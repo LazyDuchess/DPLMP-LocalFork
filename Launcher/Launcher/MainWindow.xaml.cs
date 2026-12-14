@@ -13,6 +13,8 @@ using System.Windows.Media.Imaging;
 using System.Windows.Navigation;
 using System.Windows.Shapes;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 
 namespace Launcher
 {
@@ -47,7 +49,33 @@ namespace Launcher
             _settings.Save();
         }
 
-        private void PlayButton_Click(object sender, RoutedEventArgs e)
+        // Use the same resolved endpoint for discovery and the actual ENet connection.
+        private static (string Address, string Era) QueryEra(string host, ushort port)
+        {
+            byte[] request = Encoding.ASCII.GetBytes("DPLMP/2 ERA?");
+            var addresses = Dns.GetHostAddresses(host);
+            for (int attempt = 0; attempt < 3; ++attempt)
+            {
+                foreach (var address in addresses)
+                {
+                    try
+                    {
+                        using var socket = new UdpClient(address.AddressFamily);
+                        socket.Client.ReceiveTimeout = 800;
+                        socket.Connect(address, port);
+                        socket.Send(request, request.Length);
+                        IPEndPoint sender = null;
+                        var reply = Encoding.ASCII.GetString(socket.Receive(ref sender));
+                        if (reply == "DPLMP/2 78" || reply == "DPLMP/2 06")
+                            return (address.ToString(), reply.Substring(8));
+                    }
+                    catch (SocketException) { /* Retry lost queries and alternate addresses. */ }
+                }
+            }
+            throw new TimeoutException("No era response. Check the address, UDP port and server version.");
+        }
+
+        private async void PlayButton_Click(object sender, RoutedEventArgs e)
         {
             var gamePath = Settings.Instance.GameExecutablePath;
             if (string.IsNullOrWhiteSpace(gamePath))
@@ -72,8 +100,24 @@ namespace Launcher
             _settings.Host = host;
             _settings.Port = port.ToString();
             _settings.Save();
-            if (Injector.LaunchAuto(gamePath, new[] { "-host=" + host, "-port=" + port, "-name=" + name }) != InjectionResult.Success)
-                MessageBox.Show("Could not start DPLMP.");
+            DirectPlayButton.IsEnabled = false;
+            DirectPlayButton.Content = "Checking server...";
+            try
+            {
+                var server = await Task.Run(() => QueryEra(host, port));
+                var options = new[] { "-host=" + server.Address, "-port=" + port, "-name=" + name, "-era=" + server.Era };
+                if (Injector.LaunchAuto(gamePath, options) != InjectionResult.Success)
+                    MessageBox.Show("Could not start DPLMP.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "DPLMP connection failed");
+            }
+            finally
+            {
+                DirectPlayButton.Content = "PLAY";
+                DirectPlayButton.IsEnabled = true;
+            }
         }
 
         private void Browse_Click(object sender, RoutedEventArgs e)

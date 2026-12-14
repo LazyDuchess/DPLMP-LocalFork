@@ -18,6 +18,7 @@ class Session {
     Scene last;
     double elapsed = 0;
     Id rate = 20;
+    const Id era;
     static int api(void *, Script &, const char *, lua_State *);
     void receive(Packet &);
 
@@ -25,7 +26,7 @@ class Session {
     Scene scene;
     Scripts scripts;
     Id self = 0, world = 0, tick = 0;
-    Session(Game &, const std::string &, int, const std::string &);
+    Session(Game &, const std::string &, int, const std::string &, Id era);
     ~Session();
     Session(const Session &) = delete;
     void update(double dt);

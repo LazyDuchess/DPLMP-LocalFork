@@ -3,6 +3,7 @@
 class CCharacter;
 namespace Multiplayer {
 void Option(const std::string &);
+int StartupLevel();
 void Start();
 void Update(CCharacter *, float);
 void Stop();

@@ -33,7 +33,6 @@
 
 namespace Core {
 
-	static InlineHook getForcedLevelHook{};
 	static InlineHook nodeOnEnableHook{};
 	static InlineHook cStateGameRunningHook{};
 	static InlineHook frameUpdateHook{};
@@ -88,17 +87,20 @@ namespace Core {
 		return;
 	}
 
-	static int __stdcall GetForcedLevel_Hook()
-	{
-		// For THEN: 7
-		// For NOW: 24
-		if (DeveloperMode) {
-			if (DeveloperEra == ERA_NOW)
-				return 24;
-			else
-				return 7;
-		}
-		return 24;
+	// The retail getter is only four bytes long. A five-byte detour would
+	// overlap the next function. Return the selected level in the same space.
+	static bool SelectStartupLevel() {
+		const int level = DeveloperMode ? (DeveloperEra == ERA_NOW ? 24 : 7) : Multiplayer::StartupLevel();
+		constexpr unsigned char getter[] = { 0x8B, 0x41, 0x20, 0xC3 };
+		unsigned char selection[] = { 0x6A, static_cast<unsigned char>(level), 0x58, 0xC3 };
+		static_assert(sizeof(selection) == sizeof(getter));
+		auto* target = reinterpret_cast<void*>(0x46746D);
+		if (memcmp(target, getter, sizeof(getter)) != 0)
+			return false;
+		WriteToMemory(0x46746D, selection, sizeof(selection));
+		FlushInstructionCache(GetCurrentProcess(), target, sizeof(selection));
+		printf("DPLMP startup level %d (%d)\n", level, level == 7 ? 1978 : 2006);
+		return memcmp(target, selection, sizeof(selection)) == 0;
 	}
 
 	static void __fastcall RenderCharacters_Hook(void* me, void* _, void* viewport) {
@@ -491,6 +493,11 @@ namespace Core {
 	void Initialize() {
 		ParseCommandLine();
 		WaitForSteamUnpack();
+		if (!EnableNormalGameLoop && !SelectStartupLevel()) {
+			MessageBoxW(nullptr, L"Unable to select the startup era. Check your game executable version.",
+				L"DPLMP", MB_OK | MB_ICONERROR);
+			return;
+		}
 		printf("EXE unpacked, hooking.\n");
 
 		const wchar_t* profile = D3DHooks::LocalSlot == 2 ? L"My Games\\DPLMP-2" : UserDirectory;
@@ -514,9 +521,6 @@ namespace Core {
 		frameUpdateHook = InlineHook::Create(0x45ac50, FrameUpdate_Hook);
 
 		if (!EnableNormalGameLoop) {
-			// Force in-game.
-			getForcedLevelHook = InlineHook::Create(0x46746d, GetForcedLevel_Hook);
-
 			// Stub out CStatusControlNode::OnEnable to disable life events.
 			nodeOnEnableHook = InlineHook::Create(0x48719a, Stub_Hook);
 		}

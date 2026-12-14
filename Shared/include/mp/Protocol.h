@@ -9,7 +9,9 @@
 
 namespace mp {
 using Id = uint32_t;
-constexpr Id Protocol = 0x44504c01, ScriptLimit = 65536, PayloadLimit = 4096;
+constexpr Id Protocol = 0x44504c02, ScriptLimit = 65536, PayloadLimit = 4096;
+constexpr Id Then = 1978, Now = 2006;
+constexpr int levelForEra(Id era) { return era == Then ? 7 : 24; }
 enum Message : Id { Hello, Welcome, Package, Reset, Upsert, Erase, Input, Custom, EndTick };
 enum Kind : Id { Player = 1, Vehicle, Npc };
 struct Pose {

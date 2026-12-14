@@ -32,13 +32,31 @@ struct Mock : Game {
     }
 };
 int main(int argc, char **argv) {
-    if (argc != 2 || enet_initialize())
+    if (argc != 3 || enet_initialize())
         return 1;
     try {
         int port = atoi(argv[1]);
+        const Id era = atoi(argv[2]);
+        static_assert(levelForEra(Then) == 7 && levelForEra(Now) == 24);
         Mock x, y;
-        auto a = std::make_unique<Session>(x, "127.0.0.1", port, "Alice");
-        Session b(y, "127.0.0.1", port, "Bob");
+        {
+            Session stale(x, "127.0.0.1", port, "WrongEra", era == Then ? Now : Then);
+            bool rejected = false;
+            for (int i = 0; i < 200 && !stale.self; ++i) {
+                try {
+                    stale.update(.01);
+                } catch (const std::runtime_error &ex) {
+                    rejected = std::string(ex.what()) == "Server disconnected";
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (!rejected) throw std::runtime_error("Wrong era was not rejected");
+            std::cout << "pass: stale era rejected" << std::endl;
+        }
+        x.resets = 0;
+        auto a = std::make_unique<Session>(x, "127.0.0.1", port, "Alice", era);
+        Session b(y, "127.0.0.1", port, "Bob", era);
         auto wait = [&](const char *task, auto done) {
             for (int i = 0; i < 500; i++) {
                 if (a)

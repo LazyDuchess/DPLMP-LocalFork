@@ -17,12 +17,15 @@ For Windows use the `win64-server-release` preset. Run the executable from the e
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | port | 7126 | UDP port |
+| era | 06 | Set `78` for 1978 or `06` for 2006. Restart the server after changing it. |
 | tick_rate | 20 | Simulation ticks per second, 1–60 |
 | max_players | 32 | ENet peer limit, 1–128. Actual game pools may be smaller. |
 | radius | 150 | Ownership range in world units for unoccupied vehicles and NPCs |
 | packages | sandbox | Comma-separated directory names, up to 32. Leave empty to run without game rules. |
 
 ## Joining
+
+Use matching launcher, client and server builds. The launcher queries the server on its UDP port before starting the game. The client loads the selected world and confirms it when joining. If the server changes eras during loading, relaunch from Direct Connect. Offline developer mode keeps its own era selection.
 
 Build `cmake --workflow --preset client-release` on Windows with Visual Studio 2022, Win32 C++ tools, the .NET SDK and .NET Framework 4.8 targeting pack. Extract the client archive together. Select the game executable in Settings, enter a name and use Direct Connect. Developer mode stays offline. The existing launcher selects the Steam or direct launch path. The native bindings target the supplied PC builds and need in-game testing on both.
 

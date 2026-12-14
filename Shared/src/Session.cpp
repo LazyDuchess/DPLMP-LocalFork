@@ -1,7 +1,7 @@
 #include "mp/Session.h"
 namespace mp {
-Session::Session(Game &g, const std::string &address, int port, const std::string &name)
-    : game(g), username(name) {
+Session::Session(Game &g, const std::string &address, int port, const std::string &name, Id era)
+    : game(g), username(name), era(era) {
     ENetAddress a{};
     a.port = port;
     if (enet_address_set_host(&a, address.c_str()) != 0)
@@ -55,7 +55,7 @@ void Session::receive(Packet &p) {
         p.require(!self && p.get() == Protocol);
         self = p.get();
         rate = p.get();
-        p.require(self && rate && rate <= 60);
+        p.require(self && rate && rate <= 60 && p.get() == era);
         return;
     }
     p.require(self != 0);
@@ -117,7 +117,7 @@ void Session::update(double dt) {
         if (rc < 0)
             throw std::runtime_error("Network failure");
         if (ev.type == ENET_EVENT_TYPE_CONNECT)
-            Packet(Hello).put(Protocol).str(username).send(server);
+            Packet(Hello).put(Protocol).put(era).str(username).send(server);
         else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
             std::unique_ptr<ENetPacket, decltype(&enet_packet_destroy)> guard(ev.packet, enet_packet_destroy);
             Packet p(ev.packet);

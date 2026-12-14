@@ -34,6 +34,15 @@ void Server::load(const fs::path &config) {
         if (pos == line.npos)
             throw std::runtime_error("Expected key=value");
         auto k = trim(line.substr(0, pos)), v = trim(line.substr(pos + 1));
+        if (k == "era") {
+            if (v == "78" || v == "1978")
+                era = Then;
+            else if (v == "06" || v == "2006")
+                era = Now;
+            else
+                throw std::runtime_error("Invalid era (expected 78 or 06)");
+            continue;
+        }
         if (k == "packages") {
             list = v;
             continue;
@@ -78,6 +87,18 @@ void Server::load(const fs::path &config) {
         }
     }
 }
+// The launcher needs the level before DPL initializes. No player slot or Lua
+// join event is allocated for this unconnected query on the game port.
+template <Id Era> static int ENET_CALLBACK queryEra(ENetHost *host, void *) {
+    constexpr char query[] = "DPLMP/2 ERA?";
+    if (host->receivedDataLength != sizeof(query) - 1 ||
+        std::memcmp(host->receivedData, query, sizeof(query) - 1) != 0)
+        return 0;
+    enet_uint8 reply[] = {'D','P','L','M','P','/','2',' ', Era == Then ? '7' : '0', Era == Then ? '8' : '6'};
+    enet_host_send_raw(host, &host->receivedAddress, reply, sizeof(reply));
+    return 1;
+}
+
 Server::Server(const fs::path &config) {
     load(config);
     ENetAddress addr{};
@@ -85,9 +106,10 @@ Server::Server(const fs::path &config) {
     host = enet_host_create(&addr, capacity, 1, 0, 0);
     if (!host)
         throw std::runtime_error("Cannot bind UDP port");
+    enet_host_set_intercept(host, era == Then ? queryEra<Then> : queryEra<Now>);
     host->maximumPacketSize = ScriptLimit + 128;
     host->maximumWaitingData = 512 * 1024;
-    std::cout << "Listening on UDP " << port << " at " << rate << " Hz" << std::endl;
+    std::cout << "Listening on UDP " << port << " at " << rate << " Hz, era " << era << std::endl;
 }
 Server::~Server() { enet_host_destroy(host); }
 void Server::remove(Id id) {
@@ -261,14 +283,14 @@ int Server::api(void *ctx, Script &vm, const char *op, lua_State *L) {
 void Server::receive(Connection &c, Packet &p) {
     auto type = p.get();
     if (!c.id) {
-        p.require(type == Hello && p.get() == Protocol);
+        p.require(type == Hello && p.get() == Protocol && p.get() == era);
         c.name = p.read(32);
         p.require(!c.name.empty() &&
                   c.name.find_first_not_of(
                       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_- .") == c.name.npos);
         c.id = nextId++;
         entities[c.id] = {c.id, Player};
-        Packet(Welcome).put(Protocol).put(c.id).put(rate).send(c.peer);
+        Packet(Welcome).put(Protocol).put(c.id).put(rate).put(era).send(c.peer);
         for (auto &[name, code] : downloads)
             Packet(Package).str(name).str(code).send(c.peer);
         Packet(Reset).put(0).send(c.peer);

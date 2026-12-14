@@ -36,11 +36,22 @@ end
     with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
         sock.bind(("::", 0))
         port = sock.getsockname()[1]
-    (tmp / "server.ini").write_text(f"port={port}\npackages=sandbox,probe\n")
-    server = subprocess.Popen([sys.argv[1]], cwd=tmp, stdout=subprocess.PIPE)
-    try:
-        assert b"Listening" in server.stdout.readline()
-        subprocess.run([sys.argv[2], str(port)], check=True, timeout=20)
-    finally:
-        server.terminate()
-        server.wait(timeout=3)
+    config = tmp / "server.ini"
+    config.write_text("era=90\n")
+    invalid = subprocess.run([sys.argv[1]], cwd=tmp, capture_output=True, timeout=3)
+    assert invalid.returncode and b"Invalid era" in invalid.stderr
+    for setting, year in [("", "2006"), ("era=78", "1978"), ("era=06", "2006")]:
+        config.write_text(f"port={port}\n{setting}\npackages=sandbox,probe\n")
+        server = subprocess.Popen([sys.argv[1]], cwd=tmp, stdout=subprocess.PIPE)
+        try:
+            assert b"Listening" in server.stdout.readline()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as query:
+                query.settimeout(2)
+                query.connect(("127.0.0.1", port))
+                query.send(b"DPLMP/2 ERA?")
+                assert query.recv(64) == b"DPLMP/2 " + year[-2:].encode()
+            if setting:
+                subprocess.run([sys.argv[2], str(port), year], check=True, timeout=12)
+        finally:
+            server.terminate()
+            server.wait(timeout=3)

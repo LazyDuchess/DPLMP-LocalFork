@@ -14,6 +14,8 @@ namespace Multiplayer {
 using namespace mp;
 static std::string host, username = "Unnamed";
 static int port = 7126;
+static Id era = Now;
+int StartupLevel() { return levelForEra(era); }
 static void notify(const char *msg) {
     if (auto *ui = UINotification::GetInstance()) {
         UINotification::SetCustomString(msg);
@@ -280,6 +282,8 @@ class Adapter final : public Game {
 static Adapter game;
 static std::unique_ptr<Session> session;
 void Option(const std::string &value) {
+    if (value == "-era=78") era = Then;
+    if (value == "-era=06") era = Now;
     if (value.rfind("-host=", 0) == 0)
         host = value.substr(6);
     if (value.rfind("-name=", 0) == 0)
@@ -297,7 +301,7 @@ void Start() {
     if (host.empty() || enet_initialize() != 0)
         return;
     try {
-        session = std::make_unique<Session>(game, host, port, username);
+        session = std::make_unique<Session>(game, host, port, username, era);
     } catch (const std::exception &ex) {
         enet_deinitialize();
         notify(ex.what());

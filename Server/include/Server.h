@@ -17,6 +17,7 @@ class Server {
     Scene entities;
     std::set<Id> worlds{0};
     std::set<Id> dead;
+    Id era = Now;
     Id nextWorld = 1, nextId = 1, tick = 0, rate = 20, radius = 150, port = 7126, capacity = 32;
     ENetHost *host = nullptr;
     void load(const std::filesystem::path &);
