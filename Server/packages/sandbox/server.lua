@@ -47,6 +47,7 @@ function onPacket(id, tag, data)
         if cars[id] then destroy(cars[id]) end
         local x,y,z = position(id)
         cars[id] = vehicle(instance(id), n, x,y,z-3,1.5708)
+        if cars[id] then send(id, "myCar", tostring(cars[id])) end
     elseif tag == "equip" and n>=0 and n<=5 then
         equip(id,n)
         equipped[id] = true

@@ -47,6 +47,25 @@ int Session::api(void *context, Script &vm, const char *key, lua_State *L) {
         lua_pushinteger(L, c.world);
         return 1;
     }
+    if (op == "players") {
+        lua_newtable(L);
+        for (auto &[id, e] : c.scene)
+            if (e.kind == Player) {
+                lua_pushstring(L, e.name.c_str());
+                lua_rawseti(L, -2, id);
+            }
+        return 1;
+    }
+    if (op == "entityModel" || op == "entityHealth") {
+        auto it = c.scene.find(Id(luaL_checkinteger(L, 1)));
+        if (it == c.scene.end())
+            return 0;
+        if (op == "entityModel")
+            lua_pushinteger(L, it->second.model);
+        else
+            lua_pushnumber(L, it->second.pose.health);
+        return 1;
+    }
     return c.game.api(key, L);
 }
 void Session::receive(Packet &p) {
@@ -64,8 +83,10 @@ void Session::receive(Packet &p) {
         p.require(!tick && !scripts.count(name) && scripts.size() < 32);
         auto &vm = scripts[name];
         vm = std::make_unique<Script>(name, this, api);
-        vm->bind({"send", "playerId", "instance", "keyPressed", "notify", "setTime", "localVehicle",
-                  "localNpc", "destroyLocal", "position"});
+        vm->bind({"send",         "playerId",          "instance",      "keyPressed",     "notify",
+                  "setTime",      "localVehicle",      "localNpc",      "destroyLocal",   "position",
+                  "players",      "entityModel",       "entityHealth",  "createMarker",   "destroyMarker",
+                  "attachMarker", "setMarkerPosition", "setMarkerName", "setMarkerShape", "menuCancelled"});
         vm->load(code);
         return;
     }
@@ -73,6 +94,7 @@ void Session::receive(Packet &p) {
         world = p.get();
         scene.clear();
         last.clear();
+        motion.clear();
         game.reset();
         for (auto &[n, vm] : scripts)
             vm->call("onInstance", world);
@@ -80,6 +102,7 @@ void Session::receive(Packet &p) {
         auto id = p.get();
         scene.erase(id);
         last.erase(id);
+        motion.erase(id);
         game.erase(id);
     } else if (type == Upsert) {
         Entity e;
@@ -91,11 +114,23 @@ void Session::receive(Packet &p) {
         e.revision = p.get();
         e.weapon = p.get();
         e.grant = p.get();
-        e.pose = p.pose();
+        auto prev = scene.find(e.id);
+        e.name = p.read(32);
+        if (prev != scene.end())
+            e.name = prev->second.name;
+        e.pose = p.pose(e.kind, prev == scene.end() ? nullptr : &prev->second.pose);
         p.require(e.revision && e.id && e.id < 0x80000000 && validModel(e.kind, e.model) && e.weapon <= 15 &&
                   (e.kind != Player || e.owner == e.id) && (e.id != self || e.kind == Player) &&
                   (!scene.count(e.id) || scene.at(e.id).kind == e.kind) &&
                   (scene.count(e.id) || scene.size() < 1200));
+        auto &cursor = motion[e.id];
+        if (prev == scene.end() || prev->second.revision != e.revision || prev->second.owner != e.owner ||
+            prev->second.model != e.model || prev->second.pose.car != e.pose.car ||
+            prev->second.pose.seat != e.pose.seat || prev->second.pose.distance2(e.pose) > 225 ||
+            !e.pose.health || !e.owner || e.owner == self)
+            cursor.start(e.pose);
+        else
+            cursor.aim();
         scene[e.id] = e;
     } else if (type == EndTick) {
         tick = p.get();
@@ -129,13 +164,20 @@ void Session::update(double dt) {
     }
     if (!self)
         return;
+    auto render = [&](const Entity &e) {
+        if (e.owner == self || !e.owner)
+            return game.apply(e, self);
+        Entity view = e;
+        view.pose = motion.at(e.id).advance(e.pose, dt * rate);
+        game.apply(view, self);
+    };
     // Materialize cars first so passengers can resolve their seat immediately.
     for (auto &[id, e] : scene)
         if (e.kind == Vehicle)
-            game.apply(e, self);
+            render(e);
     for (auto &[id, e] : scene)
         if (e.kind != Vehicle)
-            game.apply(e, self);
+            render(e);
     for (auto &[name, vm] : scripts)
         vm->call("onFrame", dt);
     elapsed += dt;
@@ -150,7 +192,12 @@ void Session::update(double dt) {
             continue;
         if (last.count(id) && last.at(id) == copy)
             continue;
-        Packet(Input).put(id).put(e.revision).write(copy.pose).send(server);
+        Packet(Input)
+            .put(id)
+            .put(e.revision)
+            .write(copy.pose, e.kind,
+                   last.count(id) && last.at(id).revision == e.revision ? &last.at(id).pose : nullptr)
+            .send(server);
         last[id] = copy;
     }
     enet_host_flush(host);

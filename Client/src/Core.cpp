@@ -48,7 +48,6 @@ namespace Core {
 	static InlineHook updateOverheadMapHook{};
 	static InlineHook isCheatActiveHook{};
 	static InlineHook playerDriverBehaviourStepHook{};
-	static InlineHook sendManipulationPacketHook{};
 	static InlineHook pauseSoundManagerHook{};
 	static InlineHook pauseMusicManagerHook{};
 	static InlineHook renderCharactersHook{};
@@ -105,17 +104,6 @@ namespace Core {
 
 	static void __fastcall RenderCharacters_Hook(void* me, void* _, void* viewport) {
 		renderCharactersHook.thiscall(me, viewport);
-	}
-
-	static void __fastcall Handling_SendManipulationPacket_Hook(float* me, void* _, float* packet) {
-		/*
-		if (IsGamePaused() || !PlayerSpawned) {
-			packet[0] = 0.0;
-			packet[1] = 0.0;
-			packet[2] = 0.0;
-		}*/
-		//printf("Sending manipulation packet 0: %f, 1: %f, 2: %f\n", packet[0], packet[1], packet[2]);
-		sendManipulationPacketHook.thiscall(me, packet);
 	}
 
 	static void __fastcall PlayerDriverBehaviour_Step_Hook(CPlayerDriverBehaviour* me) {
@@ -562,7 +550,7 @@ namespace Core {
 		// No cheats ma'am
 		isCheatActiveHook = InlineHook::Create(0x4c2ab6, IsCheatActive_Hook);
 
-		sendManipulationPacketHook = InlineHook::Create(0x58cb57, Handling_SendManipulationPacket_Hook);
+		if (!DeveloperMode && !EnableNormalGameLoop) Multiplayer::InstallHooks();
 
 		// DONT PAUSE AUDIO IN PAUSE MENUS
 		

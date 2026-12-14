@@ -41,7 +41,7 @@ Close both games and uncheck Local testing to restore normal launch behavior. St
 
 Only connect to trusted servers. ENet does not authenticate the server or encrypt traffic. Downloaded Lua has a limited API, but it can still consume resources and direct game engine operations.
 
-The sandbox uses **F7** for vehicles and **F8** for equipment. Press the key once, cycle with Left/Right, then press the same key to confirm. Each player can have one synchronized vehicle. The server chooses a random spawn and skin, respawns after three seconds, and broadcasts a clock running at 30 game seconds per real second. All these rules live in [sandbox](Server/packages/sandbox).
+The sandbox uses **F7** for vehicles and **F8** for equipment. Press the key once, cycle with Left/Right, then press the same key to confirm. F7 previews each model locally. Escape, Backspace, changing menus, losing focus or dying cancels the preview. Confirming removes it before requesting a vehicle from the server. Each player can have one synchronized vehicle. The map shows labeled player arrows and a circle for your own car, even when someone else drives it. The server chooses a random spawn and skin, respawns after three seconds, and broadcasts a clock running at 30 game seconds per real second. All these rules live in [sandbox](Server/packages/sandbox).
 
 ## Writing packages
 
@@ -86,13 +86,18 @@ Callbacks are `onInstance(world)`, `onTick(seconds)`, `onFrame(seconds)`, `onPac
 
 * `playerId()`, `instance()`, `position()` report the local player, world and coordinates.
 * `localVehicle(model, x, y, z [, yaw])`, `localNpc(skin, x, y, z [, yaw])` and `destroyLocal(id)` manage up to 16 local entities. Changing worlds clears both local and replicated objects.
-* `keyPressed(vk)` checks foreground arrow and function keys. `notify(text)` displays short messages. `setTime(seconds)` accepts values in [0, 86400).
+* `players()` returns a table of player IDs to names in the current instance. `entityModel(id)` and `entityHealth(id)` return nil for absent entities.
+* `createMarker(shape, name [, entityId])` returns a local handle. Use `"arrow"` or `"circle"` and a UTF-8 label of up to 64 bytes without a percent sign. The map shows the name when selected. The PC map has 32 shared item slots.
+* `attachMarker(handle, id)` follows an entity. `setMarkerPosition(handle, x, y, z [, yaw])` detaches it and sets a fixed point. Use `setMarkerName(handle, name)`, `setMarkerShape(handle, shape)` and `destroyMarker(handle)` to edit and remove markers. Instance changes clear all handles.
+* `menuCancelled()` reports pause, focus loss or an unavailable or dead player. `keyPressed(vk)` checks Escape, Backspace, foreground arrow and function keys. `notify(text)` displays short messages. `setTime(seconds)` accepts values in [0, 86400).
 
 ### Synchronization and limitations
 
 The server sends changed entity records and removals on an ordered reliable ENet channel. Each client keeps a per-world scene. A world reset clears it before the next snapshot. Vehicle ownership prefers the driver, then passengers, then the nearest living player within range. NPCs use proximity. Server revisions invalidate stale inputs on ownership changes, teleports and respawns. Clients simulate owned entities, and the server checks ownership, seat conflicts, instance, movement bounds and health decreases.
 
-This is a cooperative prototype. Occupancy and hits rely on client observations. Sandbox damage checks equipment, range, instance and cooldown but does not simulate trajectories or verify hit attribution. Vehicle synchronization covers the known car and bike handling implementations and aggregate damage. Detailed deformation, animation replication, prediction and lag compensation are outstanding.
+This is a cooperative prototype. Occupancy and hits rely on client observations. Sandbox damage checks equipment, range, instance and cooldown but does not simulate trajectories or verify hit attribution. Protocol 3 requires matching launcher, client and server builds. Remote movement interpolates over a simulation tick. Teleports, seat and ownership changes snap to the new state. Car and bike handling inputs, aggregate damage and up to 20 panel transforms and detachment flags replicate. Unchanged panels reuse the previous reliable snapshot.
+
+Character playback drives the native animation and effects systems with movement, stance, held weapon, aim, reload, shot and melee events. The server checks melee distance, instance, occupants and cooldown. Clients use the native knockdown and recovery timing. Individual animation frames, particle trajectories, detached debris physics and recovery timers are not lockstepped.
 
 ## Integration test
 

@@ -6,11 +6,43 @@ struct Mock : Game {
     std::string note;
     int times = 0, resets = 0, key = 0;
     std::map<Id, Pose> changes;
+    std::map<Id, std::string> markers;
+    Id preview = 0;
+    int created = 0, destroyed = 0;
     void reset() override {
         ++resets;
         changes.clear();
+        markers.clear();
+        preview = 0;
     }
     int api(const char *op, lua_State *L) override {
+        if (!strcmp(op, "position")) {
+            for (int i = 0; i < 3; ++i)
+                lua_pushnumber(L, 0);
+            return 3;
+        }
+        if (!strcmp(op, "localVehicle")) {
+            if (preview)
+                return luaL_error(L, "preview leaked");
+            ++created;
+            preview = 0x80000000u + lua_tointeger(L, 1);
+            lua_pushinteger(L, preview);
+            return 1;
+        }
+        if (!strcmp(op, "destroyLocal")) {
+            if (lua_tointeger(L, 1) != preview)
+                return luaL_error(L, "wrong preview");
+            ++destroyed;
+            preview = 0;
+        }
+        if (!strcmp(op, "createMarker")) {
+            Id id = lua_tointeger(L, 3);
+            markers[id] = std::string(lua_tostring(L, 1)) + ":" + lua_tostring(L, 2);
+            lua_pushinteger(L, id);
+            return 1;
+        }
+        if (!strcmp(op, "destroyMarker"))
+            markers.erase(lua_tointeger(L, 1));
         if (!strcmp(op, "notify")) {
             size_t n;
             const char *msg = luaL_checklstring(L, 1, &n);
@@ -38,6 +70,34 @@ int main(int argc, char **argv) {
         int port = atoi(argv[1]);
         const Id era = atoi(argv[2]);
         static_assert(levelForEra(Then) == 7 && levelForEra(Now) == 24);
+        Motion cursor;
+        Pose left, right;
+        left.yaw = 3.13f;
+        right.yaw = -3.13f;
+        right.x = 4;
+        right.controls = 0x64009c;
+        right.vx = 2;
+        cursor.start(left);
+        auto mid = cursor.advance(right, .5);
+        if (mid.x != 2 || mid.vx != 1 || mid.controls != 0x3200ce || std::abs(mid.yaw) < 3 ||
+            !(cursor.advance(right, .5) == right))
+            throw std::runtime_error("interpolation");
+        Pose base;
+        base.panels[0] = {{1024, 0, 0, 0, 1024, 0, 0, 0, 1024, 0, 0, 0}, true};
+        Packet full(Input), delta(Input);
+        full.write(base, Vehicle, nullptr);
+        delta.write(base, Vehicle, &base);
+        if (delta.data.size() >= full.data.size())
+            throw std::runtime_error("panel delta size");
+        delta.get();
+        bool invalid = false;
+        try {
+            delta.pose(Vehicle, nullptr);
+        } catch (const std::runtime_error &) {
+            invalid = true;
+        }
+        if (!invalid)
+            throw std::runtime_error("missing panel baseline");
         Mock x, y;
         {
             Session stale(x, "127.0.0.1", port, "WrongEra", era == Then ? Now : Then);
@@ -51,7 +111,8 @@ int main(int argc, char **argv) {
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
-            if (!rejected) throw std::runtime_error("Wrong era was not rejected");
+            if (!rejected)
+                throw std::runtime_error("Wrong era was not rejected");
             std::cout << "pass: stale era rejected" << std::endl;
         }
         x.resets = 0;
@@ -85,14 +146,26 @@ int main(int argc, char **argv) {
             x.key = 0;
             a->update(.01);
         };
+        wait("named player arrows",
+             [&] { return x.markers[alice] == "arrow:Alice" && x.markers[bob] == "arrow:Bob"; });
+        press(118);
+        press(27);
+        if (x.preview || x.destroyed != 1)
+            throw std::runtime_error("cancel");
         press(118);
         press(39);
+        if (x.preview != 0x80000001u || x.destroyed != 2 || y.preview || b.scene.size() != 2)
+            throw std::runtime_error("cycle");
         press(118);
         wait("client menu requests replicated car",
              [&] { return b.scene.size() == 3 && a->scene.size() == 3; });
         Id car = b.scene.rbegin()->first;
         if (b.scene.at(car).model != 1)
             throw std::runtime_error("car model");
+        wait("private car marker and preview cleanup", [&] {
+            return !x.preview && x.created == x.destroyed && x.markers[car] == "circle:BX-9 Racer" &&
+                   !y.markers.count(car);
+        });
         auto seat = b.scene.at(bob).pose;
         seat.car = car;
         seat.seat = 1;
@@ -107,8 +180,15 @@ int main(int argc, char **argv) {
         moved.health = .6f;
         moved.pitch = .3f;
         moved.roll = .4f;
+        moved.controls = 0x1234ff;
+        moved.buttons = 5;
+        moved.panels[19] = {{1024, 0, 0, 0, 1024, 0, 0, 0, 1024, -200, 0, 4}, true};
+        moved.panels[2] = {{1024, 0, 0, 0, 1024, 0, 0, 0, 1024, 1, 2, 3}, false};
         x.changes[car] = moved;
         wait("owner movement and damage", [&] { return b.scene.at(car).pose == moved; });
+        moved.x += 1;
+        x.changes[car] = moved;
+        wait("panel delta retained during movement", [&] { return b.scene.at(car).pose == moved; });
         x.changes.clear();
         y.changes.clear();
         // Bypass client-side ownership filtering. The server must still reject the sample.
@@ -121,16 +201,17 @@ int main(int argc, char **argv) {
         b.send("probe", "echo", "processed");
         wait("input barrier", [&] { return y.note == "processed"; });
         auto barrier = b.tick + 2;
-        wait("reject non-owner update", [&] {
-            return a->tick >= barrier && a->scene.at(car).pose == moved;
-        });
+        wait("reject non-owner update", [&] { return a->tick >= barrier && a->scene.at(car).pose == moved; });
         a->send("probe", "far", "");
         b.send("probe", "far", "");
         wait("frozen car", [&] { return !b.scene.at(car).owner; });
+        press(118);
+        if (!x.preview)
+            throw std::runtime_error("preview before world change");
         a->send("probe", "move", "");
         wait("instance isolation", [&] {
             return a->world == 1 && a->scene.size() == 3 && !a->scene.count(car) && !b.scene.count(alice) &&
-                   x.resets == 2;
+                   x.resets == 2 && !x.preview && !x.markers.count(bob);
         });
         wait("NPC proximity ownership", [&] {
             for (auto &[id, entity] : a->scene)
@@ -142,6 +223,8 @@ int main(int argc, char **argv) {
         wait("delete instance returns to default", [&] {
             return a->world == 0 && a->scene.size() == 3 && a->scene.count(car) && b.scene.count(alice);
         });
+        wait("own car marker restored after instance change",
+             [&] { return x.markers[car] == "circle:BX-9 Racer" && !y.markers.count(car); });
         auto afterCooldown = a->tick + 11;
         wait("spawn cooldown", [&] { return a->tick >= afterCooldown; });
         a->send("sandbox", "car", "4");
@@ -152,6 +235,29 @@ int main(int argc, char **argv) {
         a->send("probe", "origin", "");
         b.send("probe", "origin", "");
         wait("same arena", [&] { return b.scene.at(alice).pose.x == 0 && a->scene.at(bob).pose.x == 0; });
+        auto ped = a->scene.at(alice).pose;
+        ped.actions = Strafe | Aim | Crouch;
+        ped.vx = 2;
+        ped.vz = -1;
+        ped.aimX = 4;
+        ped.aimY = 1;
+        ped.aimZ = 8;
+        ped.held = 1;
+        ped.shots = 1;
+        x.changes[alice] = ped;
+        wait("animation, equipment, shot and aim", [&] { return b.scene.at(alice).pose == ped; });
+        ped.strike = 1;
+        ped.target = bob;
+        x.changes[alice] = ped;
+        wait("melee victim", [&] { return b.scene.at(alice).pose == ped; });
+        ped.strike = 2;
+        ped.target = alice;
+        x.changes[alice] = ped;
+        wait("invalid melee rejected", [&] {
+            auto &p = b.scene.at(alice).pose;
+            return p.strike == 2 && !p.target;
+        });
+        x.changes.clear();
         a->scripts.at("sandbox")->call("onHit", bob);
         wait("sandbox damage", [&] { return b.scene.at(bob).pose.health == .75f; });
         auto rev = b.scene.at(bob).revision;
@@ -168,7 +274,7 @@ int main(int argc, char **argv) {
         x.changes.clear();
         wait("Lua respawn", [&] { return b.scene.at(alice).pose.health > 0; });
         a.reset();
-        wait("disconnect cleanup", [&] { return b.scene.size() == 1; });
+        wait("disconnect cleanup", [&] { return b.scene.size() == 1 && !y.markers.count(alice); });
     } catch (std::exception &e) {
         std::cerr << "FAIL: " << e.what() << std::endl;
         return 1;

@@ -9,6 +9,7 @@ struct Connection {
     Id id = 0, world = 0, budget = 0, waiting = 0;
     std::string name;
     Scene sent;
+    std::map<Id, Id> lastStrike;
 };
 class Server {
     std::map<ENetPeer *, Connection> clients;

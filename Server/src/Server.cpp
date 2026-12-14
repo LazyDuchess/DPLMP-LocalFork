@@ -90,11 +90,12 @@ void Server::load(const fs::path &config) {
 // The launcher needs the level before DPL initializes. No player slot or Lua
 // join event is allocated for this unconnected query on the game port.
 template <Id Era> static int ENET_CALLBACK queryEra(ENetHost *host, void *) {
-    constexpr char query[] = "DPLMP/2 ERA?";
+    constexpr char query[] = "DPLMP/3 ERA?";
     if (host->receivedDataLength != sizeof(query) - 1 ||
         std::memcmp(host->receivedData, query, sizeof(query) - 1) != 0)
         return 0;
-    enet_uint8 reply[] = {'D','P','L','M','P','/','2',' ', Era == Then ? '7' : '0', Era == Then ? '8' : '6'};
+    enet_uint8 reply[] = {
+        'D', 'P', 'L', 'M', 'P', '/', '3', ' ', Era == Then ? '7' : '0', Era == Then ? '8' : '6'};
     enet_host_send_raw(host, &host->receivedAddress, reply, sizeof(reply));
     return 1;
 }
@@ -114,6 +115,8 @@ Server::Server(const fs::path &config) {
 Server::~Server() { enet_host_destroy(host); }
 void Server::remove(Id id) {
     entities.erase(id);
+    for (auto &[peer, c] : clients)
+        c.lastStrike.erase(id);
     for (auto &[key, e] : entities) {
         if (e.pose.car == id) {
             e.pose.car = e.pose.seat = 0;
@@ -243,6 +246,10 @@ int Server::api(void *ctx, Script &vm, const char *op, lua_State *L) {
     if (k == "teleport") {
         auto p = coords(L, 2);
         p.health = e.pose.health;
+        p.panels = e.pose.panels;
+        p.shots = e.pose.shots;
+        p.strike = e.pose.strike;
+        p.held = e.pose.held;
         e.pose = p;
         ++e.revision;
         return 0;
@@ -290,6 +297,7 @@ void Server::receive(Connection &c, Packet &p) {
                       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_- .") == c.name.npos);
         c.id = nextId++;
         entities[c.id] = {c.id, Player};
+        entities[c.id].name = c.name;
         Packet(Welcome).put(Protocol).put(c.id).put(rate).put(era).send(c.peer);
         for (auto &[name, code] : downloads)
             Packet(Package).str(name).str(code).send(c.peer);
@@ -306,7 +314,7 @@ void Server::receive(Connection &c, Packet &p) {
     }
     p.require(type == Input);
     auto id = p.get(), revision = p.get();
-    auto pose = p.pose();
+
     auto it = entities.find(id);
     if (it == entities.end())
         return;
@@ -319,6 +327,18 @@ void Server::receive(Connection &c, Packet &p) {
     if (published == c.sent.end() || published->second.revision != revision)
         return;
     const float step = 20.f + 150.f / rate;
+    auto pose = p.pose(e.kind, &e.pose);
+    if (pose.strike != e.pose.strike) {
+        auto victim = entities.find(pose.target);
+        if (victim == entities.end() || victim->first == id || victim->second.kind == Vehicle ||
+            victim->second.world != e.world || victim->second.pose.health <= 0 || victim->second.pose.car ||
+            pose.car || e.pose.distance2(victim->second.pose) > 16 ||
+            (c.lastStrike.count(id) && tick - c.lastStrike[id] < std::max(1u, rate / 2)))
+            pose.target = 0;
+        else
+            c.lastStrike[id] = tick;
+    } else
+        pose.target = e.pose.target;
     if (published->second.pose.distance2(pose) > step * step) {
         ++e.revision;
         return;
@@ -375,7 +395,8 @@ void Server::send(Connection &c) {
             .put(e.revision)
             .put(e.weapon)
             .put(e.grant)
-            .write(e.pose)
+            .str(i == c.sent.end() ? e.name : "")
+            .write(e.pose, e.kind, i == c.sent.end() ? nullptr : &i->second.pose)
             .send(c.peer);
         c.sent[id] = e;
     }

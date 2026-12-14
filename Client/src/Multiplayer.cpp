@@ -1,6 +1,7 @@
 #include "mp/Session.h"
 #include "Multiplayer.h"
 #include "Core.h"
+#include "scan.h"
 #include "LuaCharacter.h"
 #include "dpl/CCharacterManager.h"
 #include "dpl/CHandling.h"
@@ -39,7 +40,17 @@ static void equip(Id item) {
     int wire = 0;
     reinterpret_cast<void(__thiscall *)(Node *, bool *, int *)>(0x49ae73)(&node, &active, &wire);
 }
+static InlineHook messageMelee;
+#include "ReplicaState.h"
+#include "MapMarkers.h"
 struct Replica {
+    PedState ped;
+    Drive drive;
+    CHandling *controller = nullptr;
+    CCharacter *character = nullptr;
+    Pose displayed;
+    Panels panels;
+    bool owned = false;
     AutoPtr<CCharacter, int> actor{};
     std::shared_ptr<VehicleSpawnRequest> vehicle;
     Id model = 0, revision = 0, grant = 0;
@@ -91,9 +102,85 @@ class Adapter final : public Game {
     Scene local;
     Id localId = 0x80000000;
     std::set<int> pressed, held;
+    bool cancelled = false;
+    Id user = 0;
 
   public:
     CCharacter *player = nullptr;
+    void controls(CHandling *h, const Drive &d) {
+        for (auto &[id, r] : objects)
+            if (r.controller == h && r.owned) {
+                r.drive = d;
+                break;
+            }
+    }
+    void step(CCharacter *ch) {
+        for (auto &[id, r] : objects) {
+            if (r.character != ch || !r.ped.active)
+                continue;
+            auto &p = r.ped.input;
+            if (r.owned) {
+                r.ped.capture(ch);
+            } else {
+                auto victim = objects.find(p.target);
+                r.ped.play(ch, victim == objects.end() ? nullptr : victim->second.character);
+            }
+            break;
+        }
+    }
+    bool melee(CCharacter *victim, CCharacter *attacker) {
+        // The normal player request passes nullptr. The game resolves a
+        // target during Step and only then calls MessageMelee on the victim.
+        for (auto &[id, r] : objects) {
+            if (!attacker || r.character != attacker || !r.ped.active)
+                continue;
+            if (!r.owned)
+                return false; // replay delivers its confirmed message explicitly
+            for (auto &[key, other] : objects)
+                if (victim && other.character == victim && !local.count(key)) {
+                    auto &input = r.ped.input;
+                    input.target = key;
+                    ++input.strike;
+                    break;
+                }
+            break;
+        }
+        return true;
+    }
+    void fired(CWeapon *weapon) {
+        for (auto &[id, r] : objects)
+            if (r.owned && r.character &&
+                reinterpret_cast<char *>(r.character) + 0xd0 == reinterpret_cast<char *>(weapon))
+                ++r.ped.input.shots;
+    }
+    void mapItems(void *map) {
+        for (auto &[id, marker] : handles) {
+            auto &m = *marker;
+            auto &p = m.point;
+            if (m.entity) {
+                auto it = objects.find(m.entity);
+                if (it == objects.end())
+                    continue;
+                p = it->second.displayed;
+                if (m.entity == user && player) {
+                    auto mat = player->GetMatrix();
+                    p.x = mat->pos.X;
+                    p.y = mat->pos.Y;
+                    p.z = mat->pos.Z;
+                    p.yaw = atan2f(mat->forward.X, mat->forward.Z);
+                }
+            }
+            MapItem item{{p.x, p.y, p.z, 1}, p.yaw, m.arrow ? 3u : 7u, m.label, 0, 0, 0, 0};
+            if (m.arrow) {
+                item.icon = 0xffffcf50;
+                item.color = 1;
+            } else {
+                item.color = 0xff50cfff;
+                item.options = 1;
+            }
+            reinterpret_cast<void(__thiscall *)(void *, MapItem *)>(0x4b9586)(map, &item);
+        }
+    }
     std::vector<Id> hits;
     void erase(Id id) override {
         auto it = objects.find(id);
@@ -111,6 +198,9 @@ class Adapter final : public Game {
             Core::VehSpawner->DestroyVehicle(r.vehicle.get());
         }
         if (auto ch = r.actor.m_pPointer) {
+            for (auto &[key, other] : objects)
+                if (other.character && field<CCharacter *>(other.character, 0x5f4) == ch)
+                    field<CCharacter *>(other.character, 0x5f4) = nullptr;
             if (ch->GetVehicle())
                 ch->EjectFromVehicle();
             CCharacterManager::GetInstance()->FreeCharacter(&r.actor);
@@ -122,6 +212,8 @@ class Adapter final : public Game {
     void reset() override {
         while (!objects.empty())
             erase(objects.begin()->first);
+        handles.clear();
+        user = 0;
         local.clear();
         hits.clear();
         held.clear();
@@ -131,7 +223,8 @@ class Adapter final : public Game {
         pressed.clear();
         DWORD pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-        for (int key : {37, 38, 39, 40, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123}) {
+        cancelled = !ch || pid != GetCurrentProcessId() || Core::IsGamePaused() || ch->GetHealth() <= 0;
+        for (int key : {8, 27, 37, 38, 39, 40, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123}) {
             if (pid == GetCurrentProcessId() && (GetAsyncKeyState(key) & 0x8000)) {
                 if (held.insert(key).second)
                     pressed.insert(key);
@@ -147,6 +240,10 @@ class Adapter final : public Game {
         if (objects.count(e.id) && objects.at(e.id).model != e.model)
             erase(e.id);
         auto &r = objects[e.id];
+        if (self)
+            user = self;
+        r.displayed = e.pose;
+        r.owned = e.owner == self;
         r.model = e.model;
         const auto &p = e.pose;
         bool changed = r.revision != e.revision;
@@ -156,8 +253,15 @@ class Adapter final : public Game {
                     Core::VehSpawner->RequestVehicle(tVehicleModelUID(e.model), p.x, p.y, p.z, p.yaw, true);
             if (!r.car())
                 return;
-            if (e.owner != self || (changed && self))
+            r.controller = handling(r.car());
+            if (e.owner != self || (changed && self)) {
                 place(r.car(), p);
+                if (r.controller && !r.owned && e.owner)
+                    drive(r.controller, p);
+                restorePanels(r.car(), p.panels, r.panels);
+                if (changed)
+                    r.drive = {};
+            }
             r.revision = e.revision;
             return;
         }
@@ -180,6 +284,17 @@ class Adapter final : public Game {
             if (!ch)
                 return;
             mgr->CharacterSetNoFelon(ch, 2);
+        }
+        r.character = ch;
+        if (self) {
+            if (!r.ped.active || (changed && (r.owned || !r.ped.input.health))) {
+                r.ped.input = p;
+                r.ped.shots = p.shots;
+                r.ped.strike = p.strike;
+                r.ped.active = true;
+            }
+            if (!r.owned)
+                r.ped.input = p;
         }
         GameCharacter actor(ch);
         if (mine && changed && ch->GetModel() != int(e.model))
@@ -211,8 +326,16 @@ class Adapter final : public Game {
         auto &r = objects.at(e.id);
         if (r.revision != e.revision)
             return false;
-        if (e.kind == Vehicle)
-            return r.car() && readCar(r.car(), p);
+        if (e.kind == Vehicle) {
+            if (!r.car() || !readCar(r.car(), p))
+                return false;
+            readDrive(p, r.drive);
+            readPanels(r.car(), p.panels);
+            r.panels = p.panels;
+            return true;
+        }
+        p = r.ped.input;
+        r.ped.input.actions &= ~Reload;
         auto ch = e.kind == Player ? player : r.actor.m_pPointer;
         if (!ch)
             return false;
@@ -236,6 +359,12 @@ class Adapter final : public Game {
     }
     int api(const char *key, lua_State *L) override {
         std::string_view op(key);
+        if (op.find("Marker") != std::string_view::npos)
+            return markerApi(op, L);
+        if (op == "menuCancelled") {
+            lua_pushboolean(L, cancelled);
+            return 1;
+        }
         if (op == "keyPressed") {
             lua_pushboolean(L, pressed.count(int(luaL_checkinteger(L, 1))));
             return 1;
@@ -280,10 +409,48 @@ class Adapter final : public Game {
     }
 };
 static Adapter game;
+static InlineHook carInput, bikeInput, characterStep, fireWeapon, addTargets;
+static void __fastcall carControls(CHandling *h, void *, Drive *d) {
+    game.controls(h, *d);
+    carInput.thiscall(h, d);
+}
+static void __fastcall bikeControls(CHandling *h, void *, Drive *d) {
+    game.controls(h, *d);
+    bikeInput.thiscall(h, d);
+}
+static void __fastcall characterUpdate(CCharacter *ch, void *) {
+    game.step(ch);
+    characterStep.thiscall(ch);
+}
+static bool __fastcall weaponUpdate(CWeapon *w, void *) {
+    bool fired = fireWeapon.thiscall<bool>(w);
+    if (fired)
+        game.fired(w);
+    return fired;
+}
+static void __fastcall meleeUpdate(CCharacter *victim, void *, CCharacter *attacker) {
+    if (game.melee(victim, attacker))
+        messageMelee.thiscall(victim, attacker);
+}
+static void __fastcall mapUpdate(void *manager, void *, void *map) {
+    addTargets.thiscall(manager, map);
+    if (map)
+        game.mapItems(map);
+}
+void InstallHooks() {
+    carInput = InlineHook::Create(0x58cb57, carControls);
+    bikeInput = InlineHook::Create(0x588c40, bikeControls);
+    characterStep = InlineHook::Create(0x4f1b45, characterUpdate);
+    messageMelee = InlineHook::Create(0x4ebe71, meleeUpdate);
+    fireWeapon = InlineHook::Create(0x525268, weaponUpdate);
+    addTargets = InlineHook::Create(0x47454b, mapUpdate);
+}
 static std::unique_ptr<Session> session;
 void Option(const std::string &value) {
-    if (value == "-era=78") era = Then;
-    if (value == "-era=06") era = Now;
+    if (value == "-era=78")
+        era = Then;
+    if (value == "-era=06")
+        era = Now;
     if (value.rfind("-host=", 0) == 0)
         host = value.substr(6);
     if (value.rfind("-name=", 0) == 0)
