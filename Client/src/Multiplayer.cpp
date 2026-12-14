@@ -69,8 +69,58 @@ struct Replica {
     std::shared_ptr<VehicleSpawnRequest> vehicle;
     Id model = 0, revision = 0, grant = 0;
     bool acquired = false;
+    bool stripping = false;
     CVehicle *car() const { return vehicle ? vehicle->m_Vehicle : nullptr; }
 };
+// ClearAllWeapons walks a circular list until it reaches the sentinel,
+// then pops count entries from the tail. Never enter it with partial links.
+static bool inventoryReady(void *inventory) {
+    auto base = reinterpret_cast<uintptr_t>(inventory);
+    auto sentinel = base + 0x9c;
+    auto count = field<Id>(inventory, 0x98);
+    if (count > 12)
+        return false;
+    auto previous = sentinel;
+    auto node = field<uintptr_t>(inventory, 0xa0);
+    for (Id i = 0; i < count; ++i) {
+        if (node < base || node >= base + 0x90 || (node - base) % 12)
+            return false;
+        auto link = reinterpret_cast<void *>(node);
+        if (field<uintptr_t>(link, 0) != previous || !field<void *>(link, 8))
+            return false;
+        previous = node;
+        node = field<uintptr_t>(link, 4);
+    }
+    return node == sentinel && field<uintptr_t>(inventory, 0x9c) == previous;
+}
+static void updateInventory(Replica &r, CCharacter *ch, const Entity &e) {
+    if (r.grant == e.grant || !e.pose.health || ch->GetHealth() <= 0 || ch->GetDeadState())
+        return;
+    if (e.weapon) {
+        equip(e.weapon);
+    } else {
+        // HolsterWeapon only queues a request. Let the character step finish
+        // with its current item before releasing any inventory entries.
+        if (!r.stripping || ch->ValidWeapon()) {
+            if (!r.stripping || !field<uint8_t>(ch, 0x7ae))
+                ch->HolsterWeapon();
+            r.stripping = true;
+            return;
+        }
+        auto life = CLifeSystem::GetInstance();
+        auto localPlayer = life ? life->GetPlayer() : nullptr;
+        auto driver = localPlayer ? localPlayer->GetDriverBehaviour() : nullptr;
+        if (!driver || driver->GetCharacter() != ch)
+            return;
+        auto inventory = reinterpret_cast<char *>(driver) + 0x20c;
+        if (!inventoryReady(inventory))
+            return;
+        if (field<Id>(inventory, 0x98))
+            reinterpret_cast<void(__thiscall *)(void *)>(0x4fb55f)(inventory);
+    }
+    r.stripping = false;
+    r.grant = e.grant;
+}
 static CHandling *handling(CVehicle *car) {
     if (!car || field<uintptr_t>(car, 0) != 0x653170)
         return nullptr;
@@ -376,6 +426,12 @@ class Adapter final : public Game {
                 return false;
             r.eviction = mine;
             if (cmd.action == Enter || cmd.action == Hijack) {
+                // Passenger approach is replicated as ordinary movement. The
+                // seat snapshot below commits it, without a second enter task.
+                if (cmd.action == Enter && cmd.door && !cmd.options) {
+                    r.grace = 0;
+                    return false;
+                }
                 if (handling(car) && hasSeat(car, cmd.door) && !ch->GetVehicle() &&
                     ch->GetEnteringVehicle() != car)
                     ch->EnterVehicle(car, cmd.door, (cmd.options & 1) || cmd.action == Hijack,
@@ -533,6 +589,7 @@ class Adapter final : public Game {
         while (!objects.empty())
             erase(objects.begin()->first);
         handles.clear();
+        approaching = false;
         rideCar = requestedCar = sinceE = 0;
         user = 0;
         local.clear();
@@ -644,26 +701,6 @@ class Adapter final : public Game {
                 r.ped.input = p;
         }
         GameCharacter actor(ch);
-        if (mine && changed && ch->GetModel() != int(e.model))
-            actor.SwapSkin(e.model, e.model, e.variant);
-        // Rendering reads this selector independently of the model and animation set.
-        field<int>(ch, 0x790) = int(e.variant);
-        if (mine && r.grant != e.grant) {
-            if (e.weapon)
-                equip(e.weapon);
-            else {
-                auto life = CLifeSystem::GetInstance();
-                auto localPlayer = life ? life->GetPlayer() : nullptr;
-                auto driver = localPlayer ? localPlayer->GetDriverBehaviour() : nullptr;
-                if (driver && driver->GetCharacter() == ch) {
-                    ch->HolsterWeapon();
-                    // ClearAllWeapons on the embedded CCharacterWeapons list.
-                    reinterpret_cast<void(__thiscall *)(void *)>(0x4fb55f)(reinterpret_cast<char *>(driver) +
-                                                                           0x20c);
-                }
-            }
-        }
-        r.grant = e.grant;
         bool hit = r.revision && r.impactSerial != e.impact;
         if (hit)
             impact(r, ch, e);
@@ -684,13 +721,11 @@ class Adapter final : public Game {
             }
             if (p.health > 0 && (!r.revision || ch->GetHealth() <= 0 || ch->GetDeadState() == 3)) {
                 actor.Revive();
-                // Native reset also clears the movement history used by
-                // the next idle step. Walk alone changes just +0x534.
-                for (int offset : {0x414, 0x424, 0x434, 0x444})
-                    field<Vector4>(ch, offset) = {};
                 r.reaction = r.grace = 0;
-                if (mine)
+                if (mine) {
+                    approaching = false;
                     rideCar = requestedCar = sinceE = 0;
+                }
             }
             if (!animating)
                 r.eviction = false;
@@ -700,6 +735,23 @@ class Adapter final : public Game {
             }
             actor.SetHealth(p.health);
         }
+        // Complete revival with the current animation set. Keep the old
+        // model alive until the replacement has actually streamed in.
+        if (mine && p.health && ch->GetModel() != int(e.model)) {
+            if (!r.acquired) {
+                Core::ResourceMgr->Acquire(Characters, e.model);
+                r.acquired = true;
+            } else if (Core::ResourceMgr->IsLoaded(Characters, e.model)) {
+                actor.SwapSkin(e.model, e.model, e.variant);
+                // SwapSkin acquired its own reference for the local player.
+                Core::ResourceMgr->Release(Characters, e.model);
+                r.acquired = false;
+            }
+        }
+        if (!mine || ch->GetModel() == int(e.model))
+            field<int>(ch, 0x790) = int(e.variant);
+        if (mine)
+            updateInventory(r, ch, e);
         r.revision = e.revision;
     }
     bool sample(const Entity &e, Pose &p) override {
@@ -811,7 +863,7 @@ class Adapter final : public Game {
 };
 static Adapter game;
 bool InputBlocked() { return game.blocked(); }
-bool IsPassenger() { return game.passenger(); }
+bool IsPassenger() { return game.approaching || game.passenger(); }
 static InlineHook setFov;
 static void __fastcall viewportFov(void *viewport, void *, float radians) {
     if (radians > .3f && radians < 2.9f) {

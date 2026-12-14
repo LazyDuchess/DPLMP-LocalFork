@@ -1,3 +1,3 @@
-18ba1a6e1f2cfa84dec8893a90f7c4781de2c6c028ec07a881b4e8af459fb1bb  DPLMP-Client-Windows-x86.zip
+1bef667f23d285ff2288a0924400b74f80fe27ff94d06737036c35a1b71a0722  DPLMP-Client-Windows-x86.zip
 ea6876344c6d6ca49c9dd0e8d3acca5b4122c0056439b628d02ece2ba69455e9  DPLMP-Server-Linux-x64.tar.gz
 c2d6e811886ac99128f435703b9723e929a3a4bcc2ccf2c87d5ac80fbab63364  DPLMP-Server-Windows-x64.zip

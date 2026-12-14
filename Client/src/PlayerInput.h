@@ -2,6 +2,7 @@
 Breakables props;
 Id rideCar = 0, rideSeat = 0;
 DWORD rideStart = 0;
+bool approaching = false;
 Id requestedCar = 0, requestedDoor = 0, requestedOptions = 0;
 DWORD sinceE = 0;
 bool waitForRelease = false, approved = false;
@@ -31,7 +32,7 @@ bool blocked() const { return session && !session->blockers.empty(); }
 bool defer(CCharacter *ch, CVehicle *car, int door, bool hijack, bool flag) {
     if (!session || approved || !user || !ch || ch != player || !car)
         return false;
-    if (blocked() || waitForRelease || passenger())
+    if (approaching || blocked() || waitForRelease || passenger())
         return true;
     for (auto &[id, r] : objects)
         if (r.car() == car && !local.count(id)) {
@@ -49,7 +50,7 @@ bool defer(CCharacter *ch, CVehicle *car, int door, bool hijack, bool flag) {
     return false;
 }
 void driveSeat(Id car, Id door, Id options) override {
-    if (!player || blocked() || player->GetVehicle() || !objects.count(car))
+    if (!player || cancelled || approaching || blocked() || player->GetVehicle() || !objects.count(car))
         return;
     auto v = objects.at(car).car();
     if (!v)
@@ -57,17 +58,70 @@ void driveSeat(Id car, Id door, Id options) override {
     if (door > 8 || !handling(v) || !hasSeat(v, door) || field<uint8_t>(v, 0x45c) ||
         player->GetEnteringVehicle() || field<uint8_t>(player, 0x7b1))
         return;
-    if (options == 4 && (!door || door > 3))
+    if (options == 4) {
+        if (!door || door > 3)
+            return;
+        rideCar = car;
+        rideSeat = door;
+        rideStart = GetTickCount();
+        approaching = true;
+        captureRide(player, v, Enter, door, 0);
         return;
-    rideCar = options == 4 ? car : 0;
-    rideSeat = door;
-    rideStart = GetTickCount();
+    }
+    rideCar = 0;
     approved = true;
     player->EnterVehicle(v, door, options & 1, options & 2);
     approved = false;
 }
 static bool hasSeat(CVehicle *v, Id door) {
     return reinterpret_cast<bool(__fastcall *)(Id, void *, CVehicle *)>(0x5225b1)(door, nullptr, v);
+}
+static Vector4 doorOffset(const Pose &p, Id door, const Vector4 &from) {
+    float side = (door & 1) ? .9f : -.9f, forward = door < 2 ? .45f : -.8f;
+    return {p.x + side * cosf(p.yaw) + forward * sinf(p.yaw) - from.X, p.y - from.Y,
+            p.z - side * sinf(p.yaw) + forward * cosf(p.yaw) - from.Z, 0};
+}
+bool occupiedSeat(Id car, Id door) const {
+    for (auto &[key, e] : session->scene)
+        if (key != user && e.pose.car == car && e.pose.seat == door)
+            return true;
+    return false;
+}
+// Retail animated entry runs the player driver/carjack state machine.
+// Approach on foot instead and commit the reserved seat exactly once.
+void approachSeat() {
+    auto it = objects.find(rideCar);
+    auto car = it == objects.end() ? nullptr : it->second.car();
+    if (!cancelled && !blocked() && player && !player->GetVehicle() && !player->GetEnteringVehicle() &&
+        !field<uint8_t>(player, 0x7b1) && GetTickCount() - rideStart < 6500 && handling(car) &&
+        it->second.displayed.health && !field<uint8_t>(car, 0x45c) && !occupiedSeat(rideCar, rideSeat)) {
+        auto d = doorOffset(it->second.displayed, rideSeat, player->GetMatrix()->pos);
+        float distance = sqrtf(d.X * d.X + d.Z * d.Z);
+        if (fabsf(d.Y) < 3 && distance < 7) {
+            // A bike or a car approached from the far side can block
+            // the straight path. Allow boarding once alongside its body.
+            auto &p = it->second.displayed;
+            auto from = player->GetMatrix()->pos;
+            float dx = from.X - p.x, dz = from.Z - p.z;
+            bool alongside = GetTickCount() - rideStart >= 1500 && dx * dx + dz * dz < 4.f;
+            if (distance > .85f && !alongside) {
+                float scale = 2.5f / distance;
+                player->Walk(Vector4(d.X * scale, 0, d.Z * scale, 0), false, false);
+                return;
+            }
+            if (hasSeat(car, rideSeat)) {
+                approaching = false;
+                *player->GetVelocity() = {};
+                player->TeleportToVehicle(car, rideSeat, false);
+                if (player->GetVehicle() == car)
+                    return;
+            }
+        }
+    }
+    if (player && !player->GetVehicle())
+        *player->GetVelocity() = {};
+    approaching = false;
+    rideCar = 0;
 }
 void nearest(bool ride) {
     if (!ride && requestedCar) {
@@ -87,19 +141,10 @@ void nearest(bool ride) {
             // model must never receive a fabricated rear passenger.
             if (!hasSeat(r.car(), door))
                 continue;
-            bool occupied = false;
-            if (ride) {
-                for (auto &[key, e] : session->scene)
-                    if (e.pose.car == id && e.pose.seat == door)
-                        occupied = true;
-                if (occupied)
-                    continue;
-            }
-            float side = (door & 1) ? .9f : -.9f, forward = door < 2 ? .45f : -.8f;
-            float dx = p.x + side * cosf(p.yaw) + forward * sinf(p.yaw) - from.X;
-            float dz = p.z - side * sinf(p.yaw) + forward * cosf(p.yaw) - from.Z;
-            float dy = p.y - from.Y;
-            float dist = dx * dx + dy * dy + dz * dz;
+            if (ride && occupiedSeat(id, door))
+                continue;
+            auto d = doorOffset(p, door, from);
+            float dist = d.X * d.X + d.Y * d.Y + d.Z * d.Z;
             if (dist < best) {
                 target = id;
                 seat = door;
@@ -116,10 +161,15 @@ void nearest(bool ride) {
     }
 }
 void entryFrame() {
-    if (rideCar &&
-        (!player || !objects.count(rideCar) || (!player->GetVehicle() && GetTickCount() - rideStart > 8000)))
-        rideCar = 0;
     bool down = (GetAsyncKeyState('E') & 0x8000) != 0;
+    if (approaching) {
+        approachSeat();
+        waitForRelease = down;
+        sinceE = requestedCar = 0;
+        return;
+    }
+    if (rideCar && (!player || !objects.count(rideCar) || player->GetVehicle() != objects.at(rideCar).car()))
+        rideCar = 0;
     if (cancelled || blocked() || !player || !user) {
         sinceE = requestedCar = 0;
         waitForRelease = down;
