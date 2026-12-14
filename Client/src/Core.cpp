@@ -1,4 +1,5 @@
 #include "Core.h"
+#include "Multiplayer.h"
 #include "dpl/CLifeEventDataManager.h"
 #include "dpl/SpoolableResourceManager.h"
 #include "dpl/CLoadingScreen.h"
@@ -160,6 +161,7 @@ namespace Core {
 		void* retVal = cStateGameRunningHook.thiscall<void*>(cState);
 		if (!EnableNormalGameLoop)
 			CLifeEventDataManager::GetInstance()->EndAllLifeEvents();
+		Multiplayer::Stop();
 		printf("Starting up Lua virtual machine.\n");
 		Lua = std::make_unique<LuaEngine>();
 		printf("Starting up ResourceManager.\n");
@@ -172,7 +174,7 @@ namespace Core {
 		{
 			std::wstring luaScriptPath = Directory + L"\\data\\scripts\\dev.lua";
 			Lua->RunScriptFromFile(luaScriptPath);
-		}
+		} else Multiplayer::Start();
 		return retVal;
 	}
 
@@ -296,6 +298,7 @@ namespace Core {
 		if (Lua != nullptr) {
 			CCharacter* playerCharacter = GetPlayerCharacter();
 
+			Multiplayer::Update(playerCharacter, DeltaTime);
 			if (playerCharacter != nullptr) {
 				if (playerCharacter->GetHealth() > 0.0f)
 				{
@@ -420,7 +423,10 @@ namespace Core {
 
 	static void ProcessCommand(const std::wstring& cmd)
 	{
-		if (wcscmp(cmd.c_str(), L"-dev") == 0) {
+		if (cmd == L"-local=1" || cmd == L"-local=2") {
+			D3DHooks::LocalSlot = cmd.back() - L'0';
+		}
+		else if (wcscmp(cmd.c_str(), L"-dev") == 0) {
 			DeveloperMode = true;
 		}
 		else if (DeveloperMode) {
@@ -438,7 +444,7 @@ namespace Core {
 	}
 
 	static void ParseCommandLine() {
-		std::wstring cmdPath = Directory + L"\\cmd_cache.bin";
+		std::wstring cmdPath = Directory + L"\\cmd_cache_" + std::to_wstring(GetCurrentProcessId()) + L".bin";
 		std::ifstream file(cmdPath);
 
 		if (!file.good()) {
@@ -449,6 +455,7 @@ namespace Core {
 		std::string line;
 
 		while (std::getline(file, line)) {
+			Multiplayer::Option(line);
 			int count = MultiByteToWideChar(CP_UTF8, 0, line.data(), line.size(), nullptr, 0);
 
 			if (count <= 0)
@@ -463,6 +470,17 @@ namespace Core {
 
 		file.close();
 
+		// Both PC builds use this name for the game's single-instance mutex.
+		// Apply before acknowledging startup, while direct launches are suspended.
+		if (D3DHooks::LocalSlot) {
+			constexpr char original[] = "Global\\Driver";
+			char local[] = "DPLMP-local-1";
+			static_assert(sizeof(local) == sizeof(original));
+			local[sizeof(local) - 2] = char('0' + D3DHooks::LocalSlot);
+			if (memcmp(reinterpret_cast<const void*>(0x650f54), original, sizeof(original)) == 0)
+				WriteToMemory(0x650f54, local, sizeof(local));
+		}
+
 		try {
 			std::filesystem::remove(cmdPath);
 		}
@@ -471,20 +489,21 @@ namespace Core {
 	}
 
 	void Initialize() {
+		ParseCommandLine();
 		WaitForSteamUnpack();
 		printf("EXE unpacked, hooking.\n");
-		ParseCommandLine();
 
+		const wchar_t* profile = D3DHooks::LocalSlot == 2 ? L"My Games\\DPLMP-2" : UserDirectory;
 		PWSTR path_pwstr;
 		HRESULT hr = SHGetKnownFolderPath(FOLDERID_Documents, KF_FLAG_DEFAULT, NULL, &path_pwstr);
 
 		if (SUCCEEDED(hr)) {
-			AbsoluteUserDirectory = std::wstring(path_pwstr) + L"\\" + UserDirectory;
+			AbsoluteUserDirectory = std::wstring(path_pwstr) + L"\\" + profile;
 			CoTaskMemFree(path_pwstr);
 		}
 
 		// Replace My Games/Driver Parallel Lines with DPLMP user folder.
-		WriteToMemory((DWORD)0x643f90, (void*)UserDirectory, (wcslen(UserDirectory) + 1) * sizeof(wchar_t));
+		WriteToMemory((DWORD)0x643f90, (void*)profile, (wcslen(profile) + 1) * sizeof(wchar_t));
 
 		D3DHooks::Initialize();
 
@@ -564,7 +583,7 @@ namespace Core {
 		// Simple VFS for game overrides
 		HMODULE kernelBase = GetModuleHandle("KERNELBASE.DLL");
 		FARPROC fileCreateProc = GetProcAddress(kernelBase, "CreateFileW");
-		createFileHook = InlineHook::Create(fileCreateProc, CreateFileW_Hook);
+		createFileHook = InlineHook::Create(reinterpret_cast<DWORD>(fileCreateProc), CreateFileW_Hook);
 
 		// Prevent game from unloading assets that are in use by the mod ( LIKELY NOT NECESSARY, HANDLED BY THE SPOOL PRIORITY INGAME )
 		// spoolableResManagerIsRequiredHook = safetyhook::create_inline(0x548973, SpoolableResourceManager_IsRequired_Hook);

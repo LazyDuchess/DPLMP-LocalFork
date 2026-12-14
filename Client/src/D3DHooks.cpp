@@ -6,10 +6,14 @@
 #include "d3dcompiler.h"
 #include <filesystem>
 #include <fstream>
+#include <algorithm>
 
 namespace D3DHooks {
 
     bool ExtractMode = false;
+    int LocalSlot = 0;
+    static HWND gameWindow = nullptr;
+    static bool positionPending = false;
 
     enum eD3D9 : int {
         CreateDevice = 16
@@ -75,13 +79,57 @@ namespace D3DHooks {
         return createPixelShaderHook.stdcall<HRESULT>(device, pFunction, ppShader);
     }
 
+    static void SetWindowed(D3DPRESENT_PARAMETERS& params) {
+        params.Windowed = TRUE;
+        params.FullScreen_RefreshRateInHz = 0;
+        params.BackBufferFormat = D3DFMT_UNKNOWN;
+        params.PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT;
+        params.MultiSampleType = D3DMULTISAMPLE_NONE;
+        params.MultiSampleQuality = 0;
+    }
+
+    static void PositionWindow() {
+        RECT area{};
+        if (!IsWindow(gameWindow) || !SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0))
+            return;
+        const DWORD style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        auto ex = GetWindowLongW(gameWindow, GWL_EXSTYLE) & ~WS_EX_TOPMOST;
+        RECT frame{};
+        AdjustWindowRectEx(&frame, style, FALSE, ex);
+        int borderX = frame.right - frame.left, borderY = frame.bottom - frame.top;
+        int half = (area.right - area.left) / 2;
+        int height = std::min<int>(area.bottom - area.top - borderY, (half - borderX) * 9 / 16);
+        if (height <= 0) return;
+        int width = height * 16 / 9 + borderX;
+        height += borderY;
+        SetWindowLongW(gameWindow, GWL_STYLE, style);
+        SetWindowLongW(gameWindow, GWL_EXSTYLE, ex);
+        SetWindowTextW(gameWindow, LocalSlot == 1 ? L"DPLMP [1]" : L"DPLMP [2]");
+        SetWindowPos(gameWindow, HWND_NOTOPMOST,
+            area.left + (LocalSlot - 1) * half + (half - width) / 2,
+            area.top + (area.bottom - area.top - height) / 2,
+            width, height, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    }
+
+    static InlineHook resetHook{};
+    static HRESULT __stdcall Reset_Hook(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params) {
+        if (params) SetWindowed(*params);
+        return resetHook.stdcall<HRESULT>(device, params);
+    }
+
     static HRESULT __stdcall EndScene_Hook(IDirect3DDevice9* device) {
         ExtractMode = false;
         HRESULT res = endSceneHook.stdcall<HRESULT>(device);
+        if (positionPending) {
+            positionPending = false;
+            PositionWindow();
+        }
         return res;
     }
 
     static void HookDevice(void** deviceVTable) {
+        if (LocalSlot)
+            resetHook = InlineHook::Create(deviceVTable[eD3D9Device::Reset], Reset_Hook);
         endSceneHook = InlineHook::Create(deviceVTable[eD3D9Device::EndScene], EndScene_Hook);
         createPixelShaderHook = InlineHook::Create(deviceVTable[eD3D9Device::CreatePixelShader], CreatePixelShader_Hook);
     }
@@ -95,6 +143,11 @@ namespace D3DHooks {
         D3DPRESENT_PARAMETERS* pParams,
         IDirect3DDevice9** ppDevice)
     {
+        if (LocalSlot && pParams) {
+            gameWindow = pParams->hDeviceWindow ? pParams->hDeviceWindow : hFocusWindow;
+            SetWindowed(*pParams);
+            positionPending = true;
+        }
         HRESULT res = createDeviceHook.stdcall<HRESULT>(self, Adapter, DeviceType, hFocusWindow, BehaviorFlags, pParams, ppDevice);
 
         if (!hookedDevice && SUCCEEDED(res)) {

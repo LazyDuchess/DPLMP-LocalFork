@@ -33,8 +33,18 @@ namespace Launcher
 
         private void ApplySettings()
         {
+            LocalTestingBox.IsChecked = _settings.LocalTesting;
+            HostBox.Text = _settings.Host;
+            PortBox.Text = _settings.Port;
             GameExePathBox.Text = _settings.GameExecutablePath;
             PlayerNameBox.Text = _settings.PlayerName;
+        }
+
+        private void LocalTestingChanged(object sender, RoutedEventArgs e)
+        {
+            if (_settings == null) return;
+            _settings.LocalTesting = LocalTestingBox.IsChecked == true;
+            _settings.Save();
         }
 
         private void PlayButton_Click(object sender, RoutedEventArgs e)
@@ -50,7 +60,26 @@ namespace Launcher
                 MessageBox.Show("Can't find game executable.");
                 return;
             }
-            Injector.LaunchAuto(gamePath, []);
+            var host = HostBox.Text.Trim();
+            var name = PlayerNameBox.Text.Trim();
+            if (Uri.CheckHostName(host) == UriHostNameType.Unknown ||
+                !ushort.TryParse(PortBox.Text, out var port) || port == 0 ||
+                !System.Text.RegularExpressions.Regex.IsMatch(name, @"^[a-zA-Z0-9_. -]{1,32}$"))
+            {
+                MessageBox.Show("Enter a host, port (1-65535) and name (1-32 letters, digits, spaces, dots, underscores or hyphens).");
+                return;
+            }
+            _settings.Host = host;
+            _settings.Port = port.ToString();
+            _settings.Save();
+            if (Injector.LaunchAuto(gamePath, new[] { "-host=" + host, "-port=" + port, "-name=" + name }) != InjectionResult.Success)
+                MessageBox.Show("Could not start DPLMP.");
+        }
+
+        private void Browse_Click(object sender, RoutedEventArgs e)
+        {
+            var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "Game executable|*.exe" };
+            if (dialog.ShowDialog() == true) GameExePathBox.Text = dialog.FileName;
         }
 
         private void GameExePathBox_TextChanged(object sender, TextChangedEventArgs e)

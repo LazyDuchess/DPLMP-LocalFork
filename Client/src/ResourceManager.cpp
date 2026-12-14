@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "ResourceManager.h"
 #include "dpl/ECharacterType.h"
 

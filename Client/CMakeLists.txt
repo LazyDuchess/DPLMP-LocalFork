@@ -10,6 +10,7 @@ target_sources(DPLMPClient
     PRIVATE
         src/dllmain.cpp
         src/Core.cpp
+        src/Multiplayer.cpp
 	    src/dpl/CLifeEventDataManager.cpp
         src/scan.cpp
         src/dpl/SpoolableResourceManager.cpp

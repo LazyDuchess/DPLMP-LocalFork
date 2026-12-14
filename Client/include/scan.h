@@ -1,3 +1,4 @@
+#include <type_traits>
 #pragma once
 #include <Windows.h>
 #if LDSCAN_SAFETYHOOK
@@ -99,6 +100,14 @@ public:
 
 #endif
 	static InlineHook Create(DWORD address, void* target);
+	template<class Function>
+	static InlineHook Create(DWORD address, Function* target) {
+		return Create(address, reinterpret_cast<void*>(target));
+	}
+	template<class Function>
+	static InlineHook Create(void* address, Function* target) {
+		return Create(reinterpret_cast<DWORD>(address), target);
+	}
 	static InlineHook Create(void* address, void* target) { return Create((DWORD)address, target); }
 private:
 #if LDSCAN_SAFETYHOOK

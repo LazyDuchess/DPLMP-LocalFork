@@ -1,2 +1,102 @@
 # DPLMP
 Multiplayer Mod for Driver: Parallel Lines
+
+## Running a server
+
+Build with CMake 3.30+, Ninja and a C++17 compiler. The first configure fetches ENet and Lua.
+The Linux release archive includes the executable, server.ini and the sandbox package.
+
+```sh
+cmake --workflow --preset unix-server-release
+cd build/unix-server-release/Server
+./Server
+```
+
+For Windows use the `win64-server-release` preset. Run the executable from the extracted directory or pass the path to an INI file as its first argument. Package directories are relative to the INI file. Allow inbound UDP on the configured port. Stop with Ctrl+C.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| port | 7126 | UDP port |
+| tick_rate | 20 | Simulation ticks per second, 1–60 |
+| max_players | 32 | ENet peer limit, 1–128. Actual game pools may be smaller. |
+| radius | 150 | Ownership range in world units for unoccupied vehicles and NPCs |
+| packages | sandbox | Comma-separated directory names, up to 32. Leave empty to run without game rules. |
+
+## Joining
+
+Build `cmake --workflow --preset client-release` on Windows with Visual Studio 2022, Win32 C++ tools, the .NET SDK and .NET Framework 4.8 targeting pack. Extract the client archive together. Select the game executable in Settings, enter a name and use Direct Connect. Developer mode stays offline. The existing launcher selects the Steam or direct launch path. The native bindings target the supplied PC builds and need in-game testing on both.
+
+### Testing with two clients on one PC
+
+1. Extract the client and server into separate writable folders. Run Server.exe with the default sandbox.
+2. In Launcher.exe open Settings, select the game and enable **Local testing** before launching either client.
+3. In Direct Connect use 127.0.0.1 and port 7126. Enter a name, press Play and wait for the first game to load.
+4. Return to the same launcher, change the name and press Play again. The client requests two windowed views titled DPLMP [1] and DPLMP [2]. The second profile uses My Games/DPLMP-2.
+5. Confirm that each player sees the other. Spawn a car with F7 in one window and check it in the other.
+
+Close both games and uncheck Local testing to restore normal launch behavior. Steam may decline a second launch. Use the GOG build for local testing if that happens.
+
+Only connect to trusted servers. ENet does not authenticate the server or encrypt traffic. Downloaded Lua has a limited API, but it can still consume resources and direct game engine operations.
+
+The sandbox uses **F7** for vehicles and **F8** for equipment. Press the key once, cycle with Left/Right, then press the same key to confirm. Each player can have one synchronized vehicle. The server chooses a random spawn and skin, respawns after three seconds, and broadcasts a clock running at 30 game seconds per real second. All these rules live in [sandbox](Server/packages/sandbox).
+
+## Writing packages
+
+Create `packages/my_mode/server.lua`, `packages/my_mode/client.lua` or both and add `my_mode` to the INI. Restart to reload. The client receives only client.lua, in memory for that session. Each file is a separate Lua 5.4 state with restricted base, math, string and table functions. File access, module loading, bytecode loading and debug facilities are unavailable. Limits per state are 64 KiB of source, 4 MiB of Lua allocations and 200,000 Lua instructions per callback. An unhandled callback error disables that script. Use tick timers for delayed work.
+
+### Server Lua
+
+Callbacks are `onJoin(player)`, `onLeave(player)`, `onDeath(player)`, `onTick(seconds)` and `onPacket(player, tag, bytes)`. The sender comes from the connection. Validate every request. IDs are numeric, shared between players and entities. Angles use radians. Player spawns and scripted teleports are authoritative.
+
+| API | Effect |
+| --- | --- |
+| `players()`, `name(player)` | Connected IDs and display names |
+| `spawn(player, skin, x, y, z [, yaw])` | Spawn or revive with full health |
+| `createInstance()`, `deleteInstance(world)` | Allocate a world or delete it and its entities. Residents return to world 0, which cannot be deleted. |
+| `movePlayer(player, world)`, `instance(id)` | Switch worlds or read membership |
+| `vehicle(world, model, x, y, z [, yaw])`, `npc(world, skin, x, y, z [, yaw])` | Return a synchronized entity ID, or nil on rejection |
+| `destroy(id)`, `teleport(id, x, y, z [, yaw])` | Remove a non-player entity or move an entity |
+| `owner(id)`, `position(id)`, `health(id)` | Owner ID (0 means frozen), x/y/z/yaw, normalized health |
+| `equip(player, model)`, `damage(id, amount)` | Grant game equipment or subtract normalized health |
+| `send(player, tag, bytes)` | Send within the package. Player 0 broadcasts across worlds. |
+
+Example replacement server script for a private driving area per player:
+
+```lua
+local rooms = {}
+function onJoin(p)
+    local world = createInstance()
+    rooms[p] = world
+    movePlayer(p, world)
+    spawn(p, 0x52, 2454.59, 40.046, -4359.38)
+    vehicle(world, 3, 2454.59, 40.046, -4363)
+end
+function onLeave(p)
+    deleteInstance(rooms[p])
+    rooms[p] = nil
+end
+```
+
+### Client Lua
+
+Callbacks are `onInstance(world)`, `onTick(seconds)`, `onFrame(seconds)`, `onPacket(tag, bytes)` and `onHit(target)`. Tags are at most 48 bytes and binary payloads at most 4096 bytes. Use `send(tag, bytes)` to request a server action.
+
+* `playerId()`, `instance()`, `position()` report the local player, world and coordinates.
+* `localVehicle(model, x, y, z [, yaw])`, `localNpc(skin, x, y, z [, yaw])` and `destroyLocal(id)` manage up to 16 local entities. Changing worlds clears both local and replicated objects.
+* `keyPressed(vk)` checks foreground arrow and function keys. `notify(text)` displays short messages. `setTime(seconds)` accepts values in [0, 86400).
+
+### Synchronization and limitations
+
+The server sends changed entity records and removals on an ordered reliable ENet channel. Each client keeps a per-world scene. A world reset clears it before the next snapshot. Vehicle ownership prefers the driver, then passengers, then the nearest living player within range. NPCs use proximity. Server revisions invalidate stale inputs on ownership changes, teleports and respawns. Clients simulate owned entities, and the server checks ownership, seat conflicts, instance, movement bounds and health decreases.
+
+This is a cooperative prototype. Occupancy and hits rely on client observations. Sandbox damage checks equipment, range, instance and cooldown but does not simulate trajectories or verify hit attribution. Vehicle synchronization covers the known car and bike handling implementations and aggregate damage. Detailed deformation, animation replication, prediction and lag compensation are outstanding.
+
+## Integration test
+
+```sh
+cmake --preset unix-server-release -DBUILD_TESTING=ON
+cmake --build --preset unix-server-release
+ctest --test-dir build/unix-server-release --output-on-failure
+```
+
+The Python 3 harness starts a real server and two ENet sessions with stand-ins for the game engine. It exercises both Lua runtimes, custom packets, authority, instance transitions, ownership, combat and cleanup. Windows game testing is separate.

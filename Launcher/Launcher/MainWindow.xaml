@@ -7,15 +7,6 @@
         mc:Ignorable="d"
         Title="DPLMP Launcher" Height="472" Width="762">
     <TabControl>
-        <TabItem x:Name="MainTab" Header="Browser" Margin="0,0,0,0">
-            <Grid Background="#FFE5E5E5">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="90*"/>
-                    <RowDefinition Height="17*"/>
-                </Grid.RowDefinitions>
-                <Button x:Name="PlayButton" Content="PLAY" HorizontalAlignment="Center" VerticalAlignment="Center" Height="37" Width="166" IsDefault="True" Grid.Row="1" Click="PlayButton_Click"/>
-            </Grid>
-        </TabItem>
         <TabItem x:Name="DirectTab" HorizontalAlignment="Center" Header="Direct Connect" VerticalAlignment="Top" Margin="0,0,0,0" RenderTransformOrigin="0.5,0.5">
             <TabItem.RenderTransform>
                 <TransformGroup>
@@ -33,14 +24,17 @@
                 <StackPanel Grid.RowSpan="2">
                     <Grid Height="34">
                         <TextBlock HorizontalAlignment="Left" Margin="10,0,0,0" TextWrapping="Wrap" Text="Address:" VerticalAlignment="Center"/>
-                        <TextBox HorizontalAlignment="Left" Margin="71,0,0,0" TextWrapping="Wrap" VerticalAlignment="Center" Width="237" Text="127.0.0.1"/>
+                        <TextBox HorizontalAlignment="Left" Margin="71,0,0,0" TextWrapping="Wrap" VerticalAlignment="Center" Width="237" x:Name="HostBox" Text="127.0.0.1"/>
                     </Grid>
                     <Grid Height="34">
                         <TextBlock HorizontalAlignment="Left" Margin="10,0,0,0" TextWrapping="Wrap" Text="Port:" VerticalAlignment="Center"/>
-                        <TextBox HorizontalAlignment="Left" Margin="71,0,0,0" TextWrapping="Wrap" VerticalAlignment="Center" Width="99" Text="7126"/>
+                        <TextBox HorizontalAlignment="Left" Margin="71,0,0,0" TextWrapping="Wrap" VerticalAlignment="Center" Width="99" x:Name="PortBox" Text="7126"/>
                     </Grid>
+                    <TextBlock Margin="10" Text="Player name"/>
+                    <TextBox Margin="10,0" Width="237" HorizontalAlignment="Left" Text="{Binding Text, ElementName=PlayerNameBox, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                    <TextBlock Margin="10" Text="Only join trusted servers. They provide Lua packages that run in your game."/>
                 </StackPanel>
-                <Button x:Name="DirectPlayButton" Content="PLAY" HorizontalAlignment="Center" VerticalAlignment="Center" Height="37" Width="166" IsDefault="True" Grid.Row="1"/>
+                <Button x:Name="DirectPlayButton" Click="PlayButton_Click" Content="PLAY" HorizontalAlignment="Center" VerticalAlignment="Center" Height="37" Width="166" IsDefault="True" Grid.Row="1"/>
             </Grid>
         </TabItem>
         <TabItem x:Name="SettingsTab" Header="Settings" Margin="0,0,0,0">
@@ -49,12 +43,17 @@
                     <Grid Height="34">
                         <TextBlock HorizontalAlignment="Left" Margin="10,0,0,0" TextWrapping="Wrap" Text="Game Executable Path:" VerticalAlignment="Center"/>
                         <TextBox x:Name="GameExePathBox" HorizontalAlignment="Left" Margin="135,0,0,0" TextWrapping="Wrap" VerticalAlignment="Center" Width="497" TextChanged="GameExePathBox_TextChanged"/>
-                        <Button Content="Browse" HorizontalAlignment="Left" Margin="637,0,0,0" VerticalAlignment="Center" Width="80"/>
+                        <Button Content="Browse" Click="Browse_Click" HorizontalAlignment="Left" Margin="637,0,0,0" VerticalAlignment="Center" Width="80"/>
                     </Grid>
                     <Grid Height="34">
                         <TextBlock HorizontalAlignment="Left" Margin="10,0,0,0" TextWrapping="Wrap" Text="Player Name" VerticalAlignment="Center"/>
                         <TextBox x:Name="PlayerNameBox" HorizontalAlignment="Left" Margin="135,0,0,0" TextWrapping="Wrap" VerticalAlignment="Center" Width="237" Text="Unnamed" TextChanged="PlayerNameBox_TextChanged"/>
                     </Grid>
+                    <CheckBox x:Name="LocalTestingBox" Margin="10,14,10,4"
+                              Content="Local testing — allow two game instances and launch windowed"
+                              Checked="LocalTestingChanged" Unchecked="LocalTestingChanged"/>
+                    <TextBlock Margin="30,0,10,0" TextWrapping="Wrap"
+                               Text="Enable before starting either game. Click Play once per player, changing the name between launches. Steam may restrict simultaneous launches."/>
                 </StackPanel>
             </Grid>
         </TabItem>

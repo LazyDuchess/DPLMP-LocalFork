@@ -36,7 +36,7 @@ std::shared_ptr<VehicleSpawnRequest> VehicleSpawner::RequestVehicle(tVehicleMode
 	Core::ResourceMgr->Acquire(SpooledPackageType::Vehicles, request->m_Model);
 
 	if (Core::ResourceMgr->IsLoaded(SpooledPackageType::Vehicles, request->m_Model)) {
-		SpawnVehicle(request.get());
+		if (!SpawnVehicle(request.get())) m_Requests.push_back(request);
 	}
 	else
 	{

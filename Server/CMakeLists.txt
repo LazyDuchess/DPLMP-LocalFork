@@ -33,10 +33,23 @@ elseif (UNIX)
     set(CPACK_GENERATOR "TGZ")
 endif()
 
-install(CODE [[
-  file(REMOVE_RECURSE "${CMAKE_INSTALL_PREFIX}")
-]])
-
 install(TARGETS Server
     RUNTIME DESTINATION .
 )
+install(FILES server.ini DESTINATION .)
+install(DIRECTORY packages DESTINATION .)
+# Seed a local runtime without overwriting an operator's edited configuration.
+if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/server.ini")
+    configure_file(server.ini server.ini COPYONLY)
+endif()
+file(COPY packages DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+
+if(BUILD_TESTING)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_executable(SessionTest tests/SessionTest.cpp)
+    target_link_libraries(SessionTest PRIVATE Shared)
+    add_test(NAME network COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/run.py
+        $<TARGET_FILE:Server> $<TARGET_FILE:SessionTest>)
+    set_tests_properties(network PROPERTIES TIMEOUT 30)
+endif()

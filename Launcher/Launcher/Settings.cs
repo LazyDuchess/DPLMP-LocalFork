@@ -12,6 +12,22 @@ namespace Launcher
     {
         public static Settings Instance { get; private set; }
         private IniFile _ini = new();
+        public bool LocalTesting
+        {
+            get => _ini.GetProperty("General", "LocalTesting", "0") == "1";
+            set => _ini.SetProperty("General", "LocalTesting", value ? "1" : "0");
+        }
+
+        public string Host
+        {
+            get => _ini.GetProperty("Connection", "Host", "127.0.0.1");
+            set => _ini.SetProperty("Connection", "Host", value);
+        }
+        public string Port
+        {
+            get => _ini.GetProperty("Connection", "Port", "7126");
+            set => _ini.SetProperty("Connection", "Port", value);
+        }
         public string PlayerName
         {
             get

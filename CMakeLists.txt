@@ -18,6 +18,7 @@ include(FetchContent)
 # --------- SHARED FETCHCONTENTS -----------------------------
 FetchContent_Declare(
     enet
+    EXCLUDE_FROM_ALL
     GIT_REPOSITORY "https://github.com/zpl-c/enet.git"
     GIT_TAG 8647b6eaea881c86471ae29f732620d299fc20d7
     GIT_SHALLOW TRUE
@@ -25,6 +26,17 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(enet)
 # ------------------------------------------------------------
+
+FetchContent_Declare(
+    lua
+    EXCLUDE_FROM_ALL
+    GIT_REPOSITORY "https://github.com/marovira/lua.git"
+    GIT_TAG 4737fb98d04a3e2fd365e55d8cb95e4c961db3a5
+    GIT_SHALLOW TRUE
+    GIT_PROGRESS TRUE
+)
+
+FetchContent_MakeAvailable(lua)
 
 # --------- CLIENT FETCHCONTENTS -----------------------------
 if(WIN32 AND DPLMP_BUILD_CLIENT)
@@ -62,16 +74,6 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(glm)
 
 FetchContent_Declare(
-    lua
-    GIT_REPOSITORY "https://github.com/marovira/lua.git"
-    GIT_TAG 4737fb98d04a3e2fd365e55d8cb95e4c961db3a5
-    GIT_SHALLOW TRUE
-    GIT_PROGRESS TRUE
-)
-
-FetchContent_MakeAvailable(lua)
-
-FetchContent_Declare(
     sol2
     GIT_REPOSITORY "https://github.com/ThePhD/sol2.git"
     GIT_TAG c1f95a773c6f8f4fde8ca3efe872e7286afe4444
@@ -102,6 +104,10 @@ target_include_directories(xxHashStatic PUBLIC
 endif()
 # ------------------------------------------------------------
 
+option(BUILD_TESTING "Build integration tests" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+endif()
 add_subdirectory(Shared)
 
 if (WIN32 AND DPLMP_BUILD_CLIENT)
