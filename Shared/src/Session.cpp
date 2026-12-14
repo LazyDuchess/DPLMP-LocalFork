@@ -39,6 +39,10 @@ int Session::api(void *context, Script &vm, const char *key, lua_State *L) {
         c.send(vm.name, {tag, a}, {data, b});
         return 0;
     }
+    if (op == "era") {
+        lua_pushinteger(L, c.era);
+        return 1;
+    }
     if (op == "playerId") {
         lua_pushinteger(L, c.self);
         return 1;
@@ -83,10 +87,11 @@ void Session::receive(Packet &p) {
         p.require(!tick && !scripts.count(name) && scripts.size() < 32);
         auto &vm = scripts[name];
         vm = std::make_unique<Script>(name, this, api);
-        vm->bind({"send",         "playerId",          "instance",      "keyPressed",     "notify",
-                  "setTime",      "localVehicle",      "localNpc",      "destroyLocal",   "position",
-                  "players",      "entityModel",       "entityHealth",  "createMarker",   "destroyMarker",
-                  "attachMarker", "setMarkerPosition", "setMarkerName", "setMarkerShape", "menuCancelled"});
+        vm->bind({"send",          "era",          "playerId",          "instance",      "keyPressed",
+                  "notify",        "setTime",      "localVehicle",      "localNpc",      "destroyLocal",
+                  "position",      "players",      "entityModel",       "entityHealth",  "createMarker",
+                  "destroyMarker", "attachMarker", "setMarkerPosition", "setMarkerName", "setMarkerShape",
+                  "menuCancelled"});
         vm->load(code);
         return;
     }
@@ -114,6 +119,13 @@ void Session::receive(Packet &p) {
         e.revision = p.get();
         e.weapon = p.get();
         e.grant = p.get();
+        e.impact = p.get();
+        e.source = p.get();
+        e.item = p.get();
+        auto impulse = p.get();
+        e.impulseX = int16_t(impulse);
+        e.impulseZ = int16_t(impulse >> 16);
+        p.require(e.item <= 15 && std::abs(int(e.impulseX)) <= 1000 && std::abs(int(e.impulseZ)) <= 1000);
         auto prev = scene.find(e.id);
         e.name = p.read(32);
         if (prev != scene.end())

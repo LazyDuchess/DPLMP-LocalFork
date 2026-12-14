@@ -1,5 +1,8 @@
 local menu, car, item = nil, 0, 0
-local labels = {"Revolver","Glock","Magnum","Uzi","AR10","Shotgun"}
+local first = era()==1978 and 0 or 7
+local labels = era()==1978
+    and {"Revolver","Glock","Magnum","Uzi","AR10","Shotgun","Grenade Launcher"}
+    or {"Beretta","Desert Eagle","P90","MP7","Steyr","Bullpup","HK69","Minigun"}
 local models = {
     "BX-9",    "BX-9 Racer",    "Antilli VO3",    "Atlus",
     "Atlus Racer",    "Saxon",    "Saxon Cargo Trailer",    "Saxon Flatbed Trailer",
@@ -95,7 +98,7 @@ function onFrame()
         local confirm = action == menu
         close()
         if confirm then
-            send(action, tostring(action=="car" and car or item))
+            send(action, tostring(action=="car" and car or first+item))
         else
             menu = action
             show()

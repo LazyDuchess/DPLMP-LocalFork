@@ -184,6 +184,11 @@ int main(int argc, char **argv) {
         moved.buttons = 5;
         moved.panels[19] = {{1024, 0, 0, 0, 1024, 0, 0, 0, 1024, -200, 0, 4}, true};
         moved.panels[2] = {{1024, 0, 0, 0, 1024, 0, 0, 0, 1024, 1, 2, 3}, false};
+        moved.panels[2].crush = 180;
+        moved.panels[2].worldSpace = true;
+        moved.panels[7].transformed = false;
+        moved.panels[7].bend = 35;
+        moved.panels[7].material = 1;
         x.changes[car] = moved;
         wait("owner movement and damage", [&] { return b.scene.at(car).pose == moved; });
         moved.x += 1;
@@ -202,9 +207,53 @@ int main(int argc, char **argv) {
         wait("input barrier", [&] { return y.note == "processed"; });
         auto barrier = b.tick + 2;
         wait("reject non-owner update", [&] { return a->tick >= barrier && a->scene.at(car).pose == moved; });
+        moved.panels[2].detached = true;
+        moved.panels.erase(7);
+        x.changes[car] = moved;
+        wait("panel detached and other section restored", [&] { return b.scene.at(car).pose == moved; });
+        x.changes.clear();
+        auto leave = b.scene.at(bob).pose;
+        leave.ride = {1, car, Leave, 1};
+        leave.car = leave.seat = 0;
+        y.changes[bob] = leave;
+        wait("passenger exit", [&] { return a->scene.at(bob).pose.ride.action == Leave; });
+        auto before = b.scene.at(bob).revision;
+        y.changes[bob].car = car;
+        wait("reject occupied seat without entry", [&] {
+            return b.scene.at(bob).revision != before && !b.scene.at(bob).pose.car &&
+                   b.scene.at(car).owner == alice;
+        });
+        leave.ride = {2, car, Enter, 0, 1};
+        y.changes[bob] = leave;
+        wait("occupied driver entry", [&] { return b.scene.at(bob).pose.ride.action == Hijack; });
+        leave.car = car;
+        y.changes[bob] = leave;
+        wait("driver displaced", [&] {
+            auto &p = a->scene.at(alice).pose;
+            return !p.car && p.ride.action == Evicted && a->scene.at(car).owner == bob &&
+                   b.scene.at(car).owner == bob;
+        });
+        y.changes.clear();
+        a->send("probe", "origin", "");
+        wait("pedestrian at origin", [&] { return b.scene.at(alice).pose.z == 0; });
+        auto crossing = moved;
+        crossing.z = -1;
+        crossing.x = 0;
+        crossing.vz = -30;
+        y.changes[car] = crossing;
+        wait("swept vehicle impact", [&] {
+            auto &v = a->scene.at(alice);
+            return v.impact && v.source == car && v.pose.health < 1 && v.pose.health > 0;
+        });
+        y.changes.clear();
+        leave.car = 0;
+        leave.ride = {3, car, Bail};
+        y.changes[bob] = leave;
+        wait("moving exit", [&] { return a->scene.at(bob).pose.ride.action == Bail; });
+        y.changes.clear();
         a->send("probe", "far", "");
         b.send("probe", "far", "");
-        wait("frozen car", [&] { return !b.scene.at(car).owner; });
+        wait("frozen car", [&] { return !b.scene.at(car).owner && !b.scene.at(car).pose.vz; });
         press(118);
         if (!x.preview)
             throw std::runtime_error("preview before world change");
@@ -231,7 +280,13 @@ int main(int argc, char **argv) {
         wait("one car limit", [&] { return !b.scene.count(car) && b.scene.size() == 3; });
         press(119);
         press(119);
-        wait("equipment", [&] { return b.scene.at(alice).weapon == 1; });
+        Id item = era == Then ? 1u : 8u;
+        wait("equipment", [&] { return b.scene.at(alice).weapon == item; });
+        a->send("sandbox", "equip", era == Then ? "7" : "0");
+        a->send("probe", "echo", "filtered");
+        wait("equipment barrier", [&] { return x.note == "filtered"; });
+        barrier = a->tick + 2;
+        wait("reject wrong era", [&] { return a->tick >= barrier && a->scene.at(alice).weapon == item; });
         a->send("probe", "origin", "");
         b.send("probe", "origin", "");
         wait("same arena", [&] { return b.scene.at(alice).pose.x == 0 && a->scene.at(bob).pose.x == 0; });
@@ -242,7 +297,7 @@ int main(int argc, char **argv) {
         ped.aimX = 4;
         ped.aimY = 1;
         ped.aimZ = 8;
-        ped.held = 1;
+        ped.held = item;
         ped.shots = 1;
         x.changes[alice] = ped;
         wait("animation, equipment, shot and aim", [&] { return b.scene.at(alice).pose == ped; });
@@ -259,7 +314,11 @@ int main(int argc, char **argv) {
         });
         x.changes.clear();
         a->scripts.at("sandbox")->call("onHit", bob);
-        wait("sandbox damage", [&] { return b.scene.at(bob).pose.health == .75f; });
+        wait("sandbox damage", [&] {
+            auto &v = b.scene.at(bob);
+            return v.pose.health == .75f && v.source == alice && v.item == item && v.impact &&
+                   a->scene.at(bob).impact == v.impact;
+        });
         auto rev = b.scene.at(bob).revision;
         Pose forged;
         forged.x = 5000;
@@ -267,11 +326,14 @@ int main(int argc, char **argv) {
         wait("reject client teleport",
              [&] { return b.scene.at(bob).revision != rev && b.scene.at(bob).pose.x == 0; });
         y.changes.clear();
-        auto death = a->scene.at(alice).pose;
-        death.health = 0;
-        x.changes[alice] = death;
-        wait("death", [&] { return b.scene.at(alice).pose.health == 0; });
-        x.changes.clear();
+        b.send("sandbox", "equip", std::to_string(item - 1));
+        wait("second equipment grant", [&] { return b.scene.at(bob).weapon == item; });
+        b.scripts.at("sandbox")->call("onHit", alice);
+        wait("lethal impact on both clients", [&] {
+            auto &v = a->scene.at(alice);
+            return !v.pose.health && v.source == bob && v.item == item &&
+                   b.scene.at(alice).impact == v.impact;
+        });
         wait("Lua respawn", [&] { return b.scene.at(alice).pose.health > 0; });
         a.reset();
         wait("disconnect cleanup", [&] { return b.scene.size() == 1 && !y.markers.count(alice); });

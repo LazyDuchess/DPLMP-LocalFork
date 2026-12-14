@@ -41,15 +41,17 @@ Close both games and uncheck Local testing to restore normal launch behavior. St
 
 Only connect to trusted servers. ENet does not authenticate the server or encrypt traffic. Downloaded Lua has a limited API, but it can still consume resources and direct game engine operations.
 
-The sandbox uses **F7** for vehicles and **F8** for equipment. Press the key once, cycle with Left/Right, then press the same key to confirm. F7 previews each model locally. Escape, Backspace, changing menus, losing focus or dying cancels the preview. Confirming removes it before requesting a vehicle from the server. Each player can have one synchronized vehicle. The map shows labeled player arrows and a circle for your own car, even when someone else drives it. The server chooses a random spawn and skin, respawns after three seconds, and broadcasts a clock running at 30 game seconds per real second. All these rules live in [sandbox](Server/packages/sandbox).
+The sandbox uses **F7** for vehicles and **F8** for equipment. The menu and the server both restrict equipment to the active era. Press the key once, cycle with Left/Right, then press the same key to confirm. F7 previews each model locally. Escape, Backspace, changing menus, losing focus or dying cancels the preview. Confirming removes it before requesting a vehicle from the server. Each player can have one synchronized vehicle. The map shows labeled player arrows and a circle for your own car, even when someone else drives it. The server chooses a random spawn and skin, respawns after three seconds, and broadcasts a clock running at 30 game seconds per real second. All these rules live in [sandbox](Server/packages/sandbox).
 
 ## Writing packages
 
 Create `packages/my_mode/server.lua`, `packages/my_mode/client.lua` or both and add `my_mode` to the INI. Restart to reload. The client receives only client.lua, in memory for that session. Each file is a separate Lua 5.4 state with restricted base, math, string and table functions. File access, module loading, bytecode loading and debug facilities are unavailable. Limits per state are 64 KiB of source, 4 MiB of Lua allocations and 200,000 Lua instructions per callback. An unhandled callback error disables that script. Use tick timers for delayed work.
 
+Both sides can call `era()` to get the numeric year, 1978 or 2006.
+
 ### Server Lua
 
-Callbacks are `onJoin(player)`, `onLeave(player)`, `onDeath(player)`, `onTick(seconds)` and `onPacket(player, tag, bytes)`. The sender comes from the connection. Validate every request. IDs are numeric, shared between players and entities. Angles use radians. Player spawns and scripted teleports are authoritative.
+Callbacks are `onJoin(player)`, `onLeave(player)`, `onDeath(player)`, `onVehicleHit(player, vehicle, speed)`, `onTick(seconds)` and `onPacket(player, tag, bytes)`. The sender comes from the connection. Validate every request. IDs are numeric, shared between players and entities. Angles use radians. Player spawns and scripted teleports are authoritative.
 
 | API | Effect |
 | --- | --- |
@@ -60,7 +62,7 @@ Callbacks are `onJoin(player)`, `onLeave(player)`, `onDeath(player)`, `onTick(se
 | `vehicle(world, model, x, y, z [, yaw])`, `npc(world, skin, x, y, z [, yaw])` | Return a synchronized entity ID, or nil on rejection |
 | `destroy(id)`, `teleport(id, x, y, z [, yaw])` | Remove a non-player entity or move an entity |
 | `owner(id)`, `position(id)`, `health(id)` | Owner ID (0 means frozen), x/y/z/yaw, normalized health |
-| `equip(player, model)`, `damage(id, amount)` | Grant game equipment or subtract normalized health |
+| `equip(player, model)`, `damage(id, amount [, source])` | Grant game equipment or subtract normalized health. Pass a player or vehicle ID from the same instance to trigger impact playback. |
 | `send(player, tag, bytes)` | Send within the package. Player 0 broadcasts across worlds. |
 
 Example replacement server script for a private driving area per player:
@@ -95,9 +97,13 @@ Callbacks are `onInstance(world)`, `onTick(seconds)`, `onFrame(seconds)`, `onPac
 
 The server sends changed entity records and removals on an ordered reliable ENet channel. Each client keeps a per-world scene. A world reset clears it before the next snapshot. Vehicle ownership prefers the driver, then passengers, then the nearest living player within range. NPCs use proximity. Server revisions invalidate stale inputs on ownership changes, teleports and respawns. Clients simulate owned entities, and the server checks ownership, seat conflicts, instance, movement bounds and health decreases.
 
-This is a cooperative prototype. Occupancy and hits rely on client observations. Sandbox damage checks equipment, range, instance and cooldown but does not simulate trajectories or verify hit attribution. Protocol 3 requires matching launcher, client and server builds. Remote movement interpolates over a simulation tick. Teleports, seat and ownership changes snap to the new state. Car and bike handling inputs, aggregate damage and up to 20 panel transforms and detachment flags replicate. Unchanged panels reuse the previous reliable snapshot.
+Protocol 4 requires matching launcher, client and server builds. Replace both sandbox scripts when upgrading. Remote movement interpolates over a simulation tick. Cars and bikes replicate velocity, handling inputs, aggregate damage and up to 20 panel records. Deformation, material, visibility and moving-part transforms travel separately within each record. Unchanged panels reuse the last reliable snapshot.
 
-Character playback drives the native animation and effects systems with movement, stance, held weapon, aim, reload, shot and melee events. The server checks melee distance, instance, occupants and cooldown. Clients use the native knockdown and recovery timing. Individual animation frames, particle trajectories, detached debris physics and recovery timers are not lockstepped.
+Entry, carjacking, exit and diving out trigger native animations before seat correction. The server checks proximity and the entry request before transferring an occupied driver seat. It checks moving vehicles against nearby players on foot using the path between ticks. This approximates the footprint of each model. The sandbox scales damage with speed through `onVehicleHit`.
+
+Player melee uses the paired shove animations. Confirmed hits carry the source for native hit and death reactions. Blood placement uses aim height when available and otherwise defaults to torso height. Each machine simulates animation timing, particles and loose debris locally.
+
+This is a cooperative prototype. The server checks equipment grants, range, instance and cooldown for sandbox hits. It relies on client observations for shots and vehicle motion and cannot independently verify trajectories.
 
 ## Integration test
 

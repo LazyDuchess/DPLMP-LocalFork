@@ -11,7 +11,7 @@
 
 namespace mp {
 using Id = uint32_t;
-constexpr Id Protocol = 0x44504c03, ScriptLimit = 65536, PayloadLimit = 4096;
+constexpr Id Protocol = 0x44504c04, ScriptLimit = 65536, PayloadLimit = 4096;
 constexpr Id Then = 1978, Now = 2006;
 constexpr int levelForEra(Id era) { return era == Then ? 7 : 24; }
 enum Message : Id { Hello, Welcome, Package, Reset, Upsert, Erase, Input, Custom, EndTick };
@@ -21,10 +21,25 @@ enum Kind : Id { Player = 1, Vehicle, Npc };
 struct Panel {
     std::array<int16_t, 12> matrix{};
     bool detached = false;
-    bool operator==(const Panel &b) const { return matrix == b.matrix && detached == b.detached; }
+    bool transformed = true, worldSpace = false;
+    uint8_t crush = 0, bend = 0, material = 0;
+    bool operator==(const Panel &b) const {
+        return matrix == b.matrix && detached == b.detached && transformed == b.transformed &&
+               worldSpace == b.worldSpace && crush == b.crush && bend == b.bend && material == b.material;
+    }
 };
 using Panels = std::map<Id, Panel>;
 enum Action : Id { Strafe = 1, Scared = 2, Crouch = 4, Duck = 8, Aim = 16, Reload = 32 };
+// Entry and exit commands are latched until replaced. A serial prevents a
+// repeated snapshot from restarting the animation.
+enum Ride : Id { Enter = 1, Hijack = 2, Leave = 3, Bail = 4, Evicted = 5 };
+struct Transition {
+    Id serial = 0, car = 0, action = 0, door = 0, options = 0;
+    bool operator==(const Transition &b) const {
+        return serial == b.serial && car == b.car && action == b.action && door == b.door &&
+               options == b.options;
+    }
+};
 struct Pose {
     float x = 0, y = 0, z = 0, yaw = 0, health = 1;
     Id car = 0, seat = 0;
@@ -33,7 +48,10 @@ struct Pose {
     Panels panels;
     Id actions = 0, held = 0, shots = 0, strike = 0, target = 0;
     float vx = 0, vz = 0, aimX = 0, aimY = 0, aimZ = 0;
+    Transition ride;
     bool valid() const {
+        if (ride.action > Evicted || ride.door > 8 || ride.options > 3)
+            return false;
         if (actions > 63 || held > 15 || buttons > 15 || std::abs(vx) > 100 || std::abs(vz) > 100 ||
             !(std::isfinite(vx) && std::isfinite(vz) && std::abs(aimX) < 30000 && std::abs(aimY) < 30000 &&
               std::abs(aimZ) < 30000))
@@ -42,11 +60,11 @@ struct Pose {
                health >= 0 && health <= 1 && seat <= 8 && std::abs(pitch) <= 4 && std::abs(roll) <= 4;
     }
     bool operator==(const Pose &b) const {
-        return x == b.x && y == b.y && z == b.z && yaw == b.yaw && health == b.health && car == b.car &&
-               seat == b.seat && pitch == b.pitch && roll == b.roll && controls == b.controls &&
-               buttons == b.buttons && panels == b.panels && actions == b.actions && held == b.held &&
-               shots == b.shots && strike == b.strike && target == b.target && vx == b.vx && vz == b.vz &&
-               aimX == b.aimX && aimY == b.aimY && aimZ == b.aimZ;
+        return ride == b.ride && x == b.x && y == b.y && z == b.z && yaw == b.yaw && health == b.health &&
+               car == b.car && seat == b.seat && pitch == b.pitch && roll == b.roll &&
+               controls == b.controls && buttons == b.buttons && panels == b.panels && actions == b.actions &&
+               held == b.held && shots == b.shots && strike == b.strike && target == b.target && vx == b.vx &&
+               vz == b.vz && aimX == b.aimX && aimY == b.aimY && aimZ == b.aimZ;
     }
     float distance2(const Pose &b) const {
         return (x - b.x) * (x - b.x) + (y - b.y) * (y - b.y) + (z - b.z) * (z - b.z);
@@ -57,9 +75,12 @@ struct Entity {
     Pose pose;
     Id grant = 0;
     std::string name;
+    Id impact = 0, source = 0, item = 0;
+    // Horizontal vehicle velocity, in tenths of a world unit per second.
+    int16_t impulseX = 0, impulseZ = 0;
     bool operator==(const Entity &b) const {
         return revision == b.revision && owner == b.owner && pose == b.pose && weapon == b.weapon &&
-               grant == b.grant;
+               grant == b.grant && impact == b.impact;
     }
 };
 using Scene = std::map<Id, Entity>;
@@ -106,6 +127,11 @@ struct Packet {
         }
         if (kind == Vehicle) {
             put(p.controls).put(p.buttons);
+            for (float f : {p.vx, p.vz}) {
+                Id n;
+                std::memcpy(&n, &f, 4);
+                put(n);
+            }
             if (base && base->panels == p.panels)
                 return put(0xffffffff);
             Id mask = 0, detached = 0;
@@ -116,10 +142,18 @@ struct Packet {
                     detached |= 1u << i;
             }
             put(mask).put(detached);
-            for (auto &[i, panel] : p.panels)
+            for (auto &[i, panel] : p.panels) {
+                put(panel.crush | (Id(panel.bend) << 8) | (Id(panel.material) << 16) |
+                    (Id(panel.transformed) << 24) | (Id(panel.worldSpace) << 25));
+                if (!panel.transformed)
+                    continue;
                 for (int j = 0; j < 12; j += 2)
                     put(uint16_t(panel.matrix[j]) | (Id(uint16_t(panel.matrix[j + 1])) << 16));
+            }
         } else {
+            put(p.ride.serial)
+                .put(p.ride.car)
+                .put(p.ride.action | (p.ride.door << 8) | (p.ride.options << 16));
             put(p.car).put(p.seat).put(p.actions | (p.held << 8)).put(p.shots).put(p.strike).put(p.target);
             for (float f : {p.vx, p.vz, p.aimX, p.aimY, p.aimZ}) {
                 Id n;
@@ -138,6 +172,10 @@ struct Packet {
         if (kind == Vehicle) {
             p.controls = get();
             p.buttons = get();
+            for (float *f : {&p.vx, &p.vz}) {
+                Id n = get();
+                std::memcpy(f, &n, 4);
+            }
             Id mask = get();
             if (mask == 0xffffffff) {
                 require(base != nullptr);
@@ -148,7 +186,17 @@ struct Packet {
                 for (Id i = 0; i < 20; ++i)
                     if (mask & (1u << i)) {
                         auto &panel = p.panels[i];
+                        Id bits = get();
+                        require(!(bits >> 26));
+                        panel.crush = uint8_t(bits);
+                        panel.bend = uint8_t(bits >> 8);
+                        panel.material = uint8_t(bits >> 16);
+                        require(panel.material <= 3);
+                        panel.transformed = (bits >> 24) & 1;
+                        panel.worldSpace = (bits >> 25) & 1;
                         panel.detached = (detached & (1u << i)) != 0;
+                        if (!panel.transformed)
+                            continue;
                         for (int j = 0; j < 12; j += 2) {
                             Id n = get();
                             panel.matrix[j] = int16_t(n);
@@ -159,6 +207,12 @@ struct Packet {
                     }
             }
         } else {
+            p.ride.serial = get();
+            p.ride.car = get();
+            Id transition = get();
+            p.ride.action = transition & 255;
+            p.ride.door = (transition >> 8) & 255;
+            p.ride.options = transition >> 16;
             p.car = get();
             p.seat = get();
             Id flags = get();

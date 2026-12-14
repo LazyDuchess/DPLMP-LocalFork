@@ -8,6 +8,7 @@ struct Connection {
     ENetPeer *peer = nullptr;
     Id id = 0, world = 0, budget = 0, waiting = 0;
     std::string name;
+    Id exitedCar = 0, exitTick = 0;
     Scene sent;
     std::map<Id, Id> lastStrike;
 };
@@ -16,6 +17,8 @@ class Server {
     std::map<std::string, std::string> downloads;
     Scripts scripts;
     Scene entities;
+    std::map<Id, Id> boarding, lastCollision;
+    void collisions();
     std::set<Id> worlds{0};
     std::set<Id> dead;
     Id era = Now;

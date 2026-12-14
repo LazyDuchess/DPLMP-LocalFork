@@ -27,47 +27,85 @@ static void drive(CHandling *h, const Pose &p) {
     }
     h->SendManipulationPacket(d.axis);
 }
-static void readPanels(CVehicle *car, Panels &out) {
-    auto data = field<char *>(car, 0x110);
-    if (!data)
-        return;
-    out.clear();
+// Section and moving-part indices are separate on disk and in memory.
+// The renderer uses +0x10c for morph weights and visibility. +0x110 is
+// just the optional transform track, whose 0x91 flag selects world space.
+static void readPanels(CVehicle *car, Pose &p) {
+    auto parts = field<char *>(car, 0x110);
+    auto sections = field<char *>(car, 0x10c);
+    p.panels.clear();
+    const float origin[] = {p.x, p.y, p.z};
+    auto weight = [](float value) -> uint8_t {
+        return std::isfinite(value) ? uint8_t(std::lround(std::clamp(value, 0.f, 1.f) * 255)) : 0;
+    };
     for (Id i = 0; i < 20; ++i) {
-        auto part = data + i * 0xa0;
-        if (part[0x90])
-            continue; // stock
-        auto &panel = out[i];
-        panel.detached = part[0x91] != 0;
-        for (int j = 0; j < 12; ++j) {
-            float f = field<float>(part, 0x10 + 16 * (j / 3) + 4 * (j % 3));
-            float limit = j < 9 ? 4.f : 31.f;
-            panel.matrix[j] =
-                std::isfinite(f) ? int16_t(std::lround(std::clamp(f, -limit, limit) * 1024)) : 0;
+        Panel panel;
+        panel.transformed = parts && !parts[i * 0xa0 + 0x90];
+        if (sections && i < field<Id>(car, 0x74)) {
+            auto section = sections + 0x34 * i;
+            panel.crush = weight(field<float>(section, 4));
+            panel.bend = weight(field<float>(section, 8));
+            panel.material = uint8_t(section[0x30]) & 3;
+            panel.detached = field<int16_t>(section, 0xc) == 4 || (section[0x10] & 1);
         }
+        if (!panel.transformed && !panel.crush && !panel.bend && !panel.material && !panel.detached)
+            continue;
+        if (panel.transformed) {
+            auto part = parts + i * 0xa0;
+            panel.worldSpace = part[0x91] != 0;
+            for (int j = 0; j < 12; ++j) {
+                float f = field<float>(part, 0x10 + 16 * (j / 3) + 4 * (j % 3));
+                if (panel.worldSpace && j >= 9)
+                    f -= origin[j - 9];
+                float limit = j < 9 ? 4.f : 31.f;
+                panel.matrix[j] =
+                    std::isfinite(f) ? int16_t(std::lround(std::clamp(f, -limit, limit) * 1024)) : 0;
+            }
+        }
+        p.panels.emplace(i, panel);
     }
 }
-static void restorePanels(CVehicle *car, const Panels &next, Panels &previous) {
-    if (next == previous)
-        return;
-    // Native restore initializes the panel manager and both animation samples.
-    using Restore = void(__thiscall *)(CVehicle *, int, Matrix *, bool, bool);
-    auto restore = reinterpret_cast<Restore>(0x5a486f);
+static void restorePanels(CVehicle *car, const Pose &p, Panels &previous) {
+    auto &next = p.panels;
+    auto sections = field<char *>(car, 0x10c);
+    if (!sections && !next.empty()) {
+        reinterpret_cast<bool(__thiscall *)(CVehicle *)>(0x59f497)(car);
+        sections = field<char *>(car, 0x10c);
+    }
+    auto parts = field<char *>(car, 0x110);
+    const float origin[] = {p.x, p.y, p.z};
     for (Id i = 0; i < 20; ++i) {
         auto it = next.find(i);
-        if (it == next.end() && !previous.count(i))
+        bool active = it != next.end();
+        Panel stock;
+        stock.transformed = false;
+        const Panel &panel = active ? it->second : stock;
+        if (sections && i < field<Id>(car, 0x74)) {
+            auto section = sections + 0x34 * i;
+            field<float>(section, 4) = panel.crush / 255.f;
+            field<float>(section, 8) = panel.bend / 255.f;
+            section[0x30] = panel.material;
+            // Never fabricate a physics joint or copy its pointer from a peer.
+            section[0x10] = (section[0x10] & ~1) | int(panel.detached);
+        }
+        if (!panel.transformed && (!parts || parts[i * 0xa0 + 0x90]))
             continue;
-        if (it != next.end() && previous.count(i) && previous.at(i) == it->second)
+        if (panel.transformed && !panel.worldSpace && previous.count(i) && previous.at(i) == panel && parts &&
+            !parts[i * 0xa0 + 0x90])
             continue;
         alignas(16) Matrix m({1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1});
-        if (it != next.end())
+        if (panel.transformed) {
             for (int j = 0; j < 12; ++j)
-                m.M[j / 3][j % 3] = it->second.matrix[j] / 1024.f;
-        restore(car, i, &m, it != next.end() && it->second.detached, it == next.end());
+                m.M[j / 3][j % 3] = panel.matrix[j] / 1024.f;
+            if (panel.worldSpace)
+                for (int j = 0; j < 3; ++j)
+                    m.M[3][j] += origin[j];
+        }
+        using Restore = void(__thiscall *)(CVehicle *, int, Matrix *, bool, bool);
+        reinterpret_cast<Restore>(0x5a486f)(car, i, &m, panel.worldSpace, !panel.transformed);
     }
-    if (field<void *>(car, 0x110))
-        previous = next;
+    previous = next;
 }
-
 struct PedState {
     Pose input;
     bool active = false;

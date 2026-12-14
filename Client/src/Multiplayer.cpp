@@ -40,7 +40,7 @@ static void equip(Id item) {
     int wire = 0;
     reinterpret_cast<void(__thiscall *)(Node *, bool *, int *)>(0x49ae73)(&node, &active, &wire);
 }
-static InlineHook messageMelee;
+static InlineHook messageMelee, takeDamage;
 #include "ReplicaState.h"
 #include "MapMarkers.h"
 struct Replica {
@@ -50,7 +50,10 @@ struct Replica {
     CCharacter *character = nullptr;
     Pose displayed;
     Panels panels;
-    bool owned = false;
+    bool owned = false, isPlayer = false;
+    Id rideSerial = 0, impactSerial = 0;
+    float grace = 0;
+    bool eviction = false;
     AutoPtr<CCharacter, int> actor{};
     std::shared_ptr<VehicleSpawnRequest> vehicle;
     Id model = 0, revision = 0, grant = 0;
@@ -66,6 +69,14 @@ static CHandling *handling(CVehicle *car) {
     // Only the known car and bike Teleport implementations use this ABI.
     return table[63] == 0x58ad5d || table[63] == 0x58f7d4 ? h : nullptr;
 }
+// The car and bike Teleport implementations pass the third argument
+// to the physics body's linear velocity setter.
+static void *body(CHandling *h) {
+    if (!h)
+        return nullptr;
+    auto table = *reinterpret_cast<uintptr_t **>(h);
+    return field<void *>(h, table[63] == 0x58ad5d ? 0x54 : 0xa0);
+}
 static void place(CVehicle *car, const Pose &p) {
     auto h = handling(car);
     if (!h)
@@ -73,7 +84,7 @@ static void place(CVehicle *car, const Pose &p) {
     auto table = *reinterpret_cast<uintptr_t **>(h);
     using Teleport = void(__thiscall *)(CHandling *, Vector4, Vector4, Vector4);
     auto q = glm::quat(glm::vec3(p.pitch, p.yaw, p.roll));
-    reinterpret_cast<Teleport>(table[63])(h, {p.x, p.y, p.z, 1}, {q.x, q.y, q.z, q.w}, {0, 0, 0, 0});
+    reinterpret_cast<Teleport>(table[63])(h, {p.x, p.y, p.z, 1}, {q.x, q.y, q.z, q.w}, {p.vx, 0, p.vz, 0});
     // QueryVehicleDamageInternal sums the two damage accumulators.
     auto dmg = reinterpret_cast<float *>(reinterpret_cast<char *>(car) + 0x574);
     dmg[0] = 1 - p.health;
@@ -86,6 +97,11 @@ static bool readCar(CVehicle *car, Pose &p) {
     auto table = *reinterpret_cast<uintptr_t **>(h);
     alignas(16) Matrix m;
     reinterpret_cast<Matrix *(__thiscall *)(CHandling *, Matrix *)>(table[2])(h, &m);
+    if (auto physics = body(h)) {
+        auto &v = field<Vector4>(physics, 0x90);
+        p.vx = std::clamp(v.X, -100.f, 100.f);
+        p.vz = std::clamp(v.Z, -100.f, 100.f);
+    }
     p.x = m.pos.X;
     p.y = m.pos.Y;
     p.z = m.pos.Z;
@@ -107,6 +123,108 @@ class Adapter final : public Game {
 
   public:
     CCharacter *player = nullptr;
+    bool isPlayer(CCharacter *ch) const {
+        if (!ch)
+            return false;
+        for (auto &[id, r] : objects)
+            if (r.isPlayer && r.character == ch)
+                return true;
+        return false;
+    }
+    bool shot(CCharacter *ch, CCharacter *attacker) {
+        if (!attacker || attacker == ch || !isPlayer(attacker))
+            return false;
+        for (auto &[id, r] : objects)
+            if (r.isPlayer && r.character == ch) {
+                // Only the shooter's simulation may request damage. Other peers
+                // replay the confirmed hit, even if their local ray missed.
+                if (attacker == player && hits.size() < 32)
+                    hits.push_back(id);
+                return true;
+            }
+        return false;
+    }
+    void captureRide(CCharacter *ch, CVehicle *car, Id action, int door, Id options) {
+        if (!car || ch != player || !objects.count(user) || door < 0 || door > 8)
+            return;
+        for (auto &[id, r] : objects)
+            if (r.car() == car && !local.count(id)) {
+                auto &ride = objects.at(user).ped.input.ride;
+                ride = {ride.serial + 1, id, action, Id(door), options};
+                break;
+            }
+    }
+    bool animateRide(Replica &r, CCharacter *ch, const Pose &p, bool mine) {
+        auto &cmd = p.ride;
+        if (!r.revision || !p.health || !cmd.serial) {
+            r.rideSerial = cmd.serial;
+            r.grace = 0;
+            return false;
+        }
+        if (r.rideSerial != cmd.serial) {
+            auto it = objects.find(cmd.car);
+            auto car = it == objects.end() ? nullptr : it->second.car();
+            if (!car)
+                return false;
+            r.rideSerial = cmd.serial;
+            if (mine && cmd.action != Evicted)
+                return false;
+            r.eviction = mine;
+            if (cmd.action == Enter || cmd.action == Hijack) {
+                if (!ch->GetVehicle() && ch->GetEnteringVehicle() != car)
+                    ch->EnterVehicle(car, cmd.door, (cmd.options & 1) || cmd.action == Hijack,
+                                     cmd.options & 2);
+                r.grace = cmd.action == Hijack ? 4.f : 2.5f;
+            } else if (ch->GetVehicle() == car) {
+                ch->ExitVehicle(cmd.action == Bail      ? 5
+                                : cmd.action == Evicted ? 1
+                                                        : 0,
+                                cmd.options & 1, (cmd.options >> 1) & 1);
+                r.grace = cmd.action == Bail ? 1.4f : 2.f;
+            }
+        }
+        return r.grace > 0;
+    }
+    void impact(Replica &r, CCharacter *ch, const Entity &e) {
+        auto src = objects.find(e.source);
+        if (src == objects.end())
+            return;
+        auto &a = src->second;
+        if (e.item && a.character && takeDamage.m_Result == InjectionResult::Success) {
+            auto point = a.character->GetMatrix()->pos;
+            int model = int(e.item) - 1;
+            // The native handler selects the directional death animation
+            // and sets the hit flag. Health is reconciled immediately below.
+            float loss = std::max(.001f, r.displayed.health - e.pose.health);
+            float scale = field<int>(ch, 0x760) == 0 ? .1f : 1.f;
+            float modifier = field<float>(ch, 0x77c);
+            float amount = loss / (scale * std::max(.01f, modifier));
+            ch->SetHealth(r.displayed.health);
+            takeDamage.thiscall(ch, amount, &point, &model, false, a.character);
+            auto fx = *reinterpret_cast<void **>(0x70c704);
+            if (fx && a.character != player) {
+                auto pos = ch->GetMatrix()->pos;
+                auto &aim = a.displayed;
+                float h = aim.aimY - pos.Y;
+                pos.Y += (aim.actions & Aim) && h >= 0 && h <= 2 ? h : 1.1f;
+                alignas(16) Matrix m({1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, pos);
+                Id token[2]{};
+                reinterpret_cast<void *(__thiscall *)(void *, Id *, Id, Matrix *)>(0x4de902)(fx, token,
+                                                                                             0x168d0a97, &m);
+            }
+        } else if (!e.item && a.car() && !ch->GetVehicle()) {
+            auto physics = body(a.controller);
+            if (!physics || ch->GetHealth() <= 0)
+                return;
+            // HitByCar's final flag suppresses a second local damage roll.
+            Vector4 velocity(e.impulseX * .1f, 0, e.impulseZ * .1f, 0);
+            auto state = reinterpret_cast<char *>(ch) + 0x190;
+            if (field<CCharacter *>(state, 4) != ch)
+                return;
+            reinterpret_cast<void(__thiscall *)(void *, Vector4 *, Vector4 *, void *, bool)>(0x51f4ea)(
+                state, &velocity, nullptr, physics, true);
+        }
+    }
     void controls(CHandling *h, const Drive &d) {
         for (auto &[id, r] : objects)
             if (r.controller == h && r.owned) {
@@ -116,7 +234,7 @@ class Adapter final : public Game {
     }
     void step(CCharacter *ch) {
         for (auto &[id, r] : objects) {
-            if (r.character != ch || !r.ped.active)
+            if (r.character != ch || !r.ped.active || r.grace > 0)
                 continue;
             auto &p = r.ped.input;
             if (r.owned) {
@@ -220,6 +338,8 @@ class Adapter final : public Game {
     }
     void frame(CCharacter *ch) {
         player = ch;
+        for (auto &[id, r] : objects)
+            r.grace = std::max(0.f, r.grace - Core::DeltaTime);
         pressed.clear();
         DWORD pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &pid);
@@ -242,7 +362,9 @@ class Adapter final : public Game {
         auto &r = objects[e.id];
         if (self)
             user = self;
-        r.displayed = e.pose;
+        r.isPlayer = e.kind == Player;
+        if (e.kind == Vehicle)
+            r.displayed = e.pose;
         r.owned = e.owner == self;
         r.model = e.model;
         const auto &p = e.pose;
@@ -258,7 +380,7 @@ class Adapter final : public Game {
                 place(r.car(), p);
                 if (r.controller && !r.owned && e.owner)
                     drive(r.controller, p);
-                restorePanels(r.car(), p.panels, r.panels);
+                restorePanels(r.car(), p, r.panels);
                 if (changed)
                     r.drive = {};
             }
@@ -302,17 +424,27 @@ class Adapter final : public Game {
         if (mine && e.weapon && r.grant != e.grant)
             equip(e.weapon);
         r.grant = e.grant;
-        if (changed || e.owner != self) {
-            if (!changed && e.kind == Player && p.health > 0 && ch->GetHealth() + 0.001f < p.health)
-                hits.push_back(e.id);
+        bool hit = r.revision && r.impactSerial != e.impact;
+        if (hit)
+            impact(r, ch, e);
+        r.impactSerial = e.impact;
+        r.displayed = p;
+        bool animating = animateRide(r, ch, p, mine);
+        if (changed || e.owner != self || (mine && r.eviction)) {
             auto car = p.car && objects.count(p.car) ? objects.at(p.car).car() : nullptr;
-            if (ch->GetVehicle() && ch->GetVehicle() != car)
+            if (!animating && ch->GetVehicle() && ch->GetVehicle() != car)
                 ch->EjectFromVehicle();
-            if (car && !ch->GetVehicle())
-                ch->TeleportToVehicle(car, p.seat, false);
-            if (p.health > 0 && (!r.revision || ch->GetHealth() <= 0 || ch->GetDeadState()))
+            if (!animating && car && !ch->GetVehicle()) {
+                // The previous driver can still be playing the exit animation.
+                auto driver = field<CCharacter *>(car, 0x4e4);
+                if (p.seat || !driver || driver == ch || !isPlayer(driver))
+                    ch->TeleportToVehicle(car, p.seat, false);
+            }
+            if (p.health > 0 && (!r.revision || ch->GetHealth() <= 0 || ch->GetDeadState() == 3))
                 actor.Revive();
-            if (!car) {
+            if (!animating)
+                r.eviction = false;
+            if (!animating && !car && !(mine && hit)) {
                 actor.SetPosition(p.x, p.y, p.z);
                 actor.SetRotation(0, sinf(p.yaw / 2), 0, cosf(p.yaw / 2));
             }
@@ -330,10 +462,12 @@ class Adapter final : public Game {
             if (!r.car() || !readCar(r.car(), p))
                 return false;
             readDrive(p, r.drive);
-            readPanels(r.car(), p.panels);
+            readPanels(r.car(), p);
             r.panels = p.panels;
             return true;
         }
+        if (r.eviction)
+            return false;
         p = r.ped.input;
         r.ped.input.actions &= ~Reload;
         auto ch = e.kind == Player ? player : r.actor.m_pPointer;
@@ -410,6 +544,54 @@ class Adapter final : public Game {
 };
 static Adapter game;
 static InlineHook carInput, bikeInput, characterStep, fireWeapon, addTargets;
+static InlineHook attackMode, receiveMode, enterVehicle, exitVehicle;
+static void __fastcall chooseAttack(void *state, void *) {
+    auto victim = *reinterpret_cast<CCharacter **>(0x70702c);
+    auto data = field<void *>(state, 0);
+    if (!data || !game.isPlayer(victim))
+        return attackMode.thiscall(state);
+    // SetMeleeMode chooses grab for role zero and shove for the network role.
+    // Scope the role override to this choice, preserving normal NPC combat.
+    auto &role = field<int>(data, 0x750);
+    int saved = role;
+    role = eCharacterRole_Network;
+    attackMode.thiscall(state);
+    role = saved;
+}
+static void __fastcall chooseReaction(void *state, void *) {
+    auto victim = field<CCharacter *>(state, 4);
+    auto attacker = victim ? field<CCharacter *>(victim, 0x5f4) : nullptr;
+    if (!attacker || !game.isPlayer(victim))
+        return receiveMode.thiscall(state);
+    // The victim may step before the attacker. Force the paired shove clip.
+    auto &clip = field<int>(attacker, 0x624);
+    auto &role = field<int>(attacker, 0x760);
+    int saved = clip, oldRole = role;
+    clip = 0x7a;
+    role = eCharacterRole_Network;
+    receiveMode.thiscall(state);
+    role = oldRole;
+    clip = saved;
+}
+static void __fastcall enterUpdate(CCharacter *ch, void *, CVehicle *car, int door, bool hijack, bool flag) {
+    bool pending = field<uint8_t>(ch, 0x7b1);
+    enterVehicle.thiscall(ch, car, door, hijack, flag);
+    if (!pending && field<uint8_t>(ch, 0x7b1))
+        game.captureRide(ch, car, hijack ? Hijack : Enter, door, Id(hijack) | (Id(flag) << 1));
+}
+static void __fastcall exitUpdate(CCharacter *ch, void *, int reason, bool first, bool second) {
+    auto car = ch->GetVehicle();
+    bool pending = field<uint8_t>(ch, 0x7b2);
+    exitVehicle.thiscall(ch, reason, first, second);
+    if (!pending && field<uint8_t>(ch, 0x7b2) && (reason == 0 || reason == 5))
+        game.captureRide(ch, car, reason == 5 ? Bail : Leave, 0, Id(first) | (Id(second) << 1));
+}
+static void __fastcall damageUpdate(CCharacter *ch, void *, float amount, Vector4 *origin, int *model,
+                                    bool flag, CCharacter *attacker) {
+    if (model && amount > 0 && game.shot(ch, attacker))
+        return;
+    takeDamage.thiscall(ch, amount, origin, model, flag, attacker);
+}
 static void __fastcall carControls(CHandling *h, void *, Drive *d) {
     game.controls(h, *d);
     carInput.thiscall(h, d);
@@ -438,6 +620,11 @@ static void __fastcall mapUpdate(void *manager, void *, void *map) {
         game.mapItems(map);
 }
 void InstallHooks() {
+    attackMode = InlineHook::Create(0x519e50, chooseAttack);
+    receiveMode = InlineHook::Create(0x51a025, chooseReaction);
+    enterVehicle = InlineHook::Create(0x4ebf46, enterUpdate);
+    exitVehicle = InlineHook::Create(0x4eb560, exitUpdate);
+    takeDamage = InlineHook::Create(0x4efc97, damageUpdate);
     carInput = InlineHook::Create(0x58cb57, carControls);
     bikeInput = InlineHook::Create(0x588c40, bikeControls);
     characterStep = InlineHook::Create(0x4f1b45, characterUpdate);
