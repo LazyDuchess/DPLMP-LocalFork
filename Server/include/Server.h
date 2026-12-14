@@ -2,14 +2,17 @@
 #include "mp/Protocol.h"
 #include "mp/Script.h"
 #include <set>
+#include <vector>
 #include <filesystem>
 namespace mp {
 struct Connection {
     ENetPeer *peer = nullptr;
     Id id = 0, world = 0, budget = 0, waiting = 0;
     std::string name;
-    Id exitedCar = 0, exitTick = 0;
+    Id launchTick = 0, launchWorld = 0, projectiles = 0;
     Scene sent;
+    Id entryCar = 0, entryTick = 0, recoveryTick = 0;
+    size_t sceneryCursor = 0;
     std::map<Id, Id> lastStrike;
 };
 class Server {
@@ -18,7 +21,14 @@ class Server {
     Scripts scripts;
     Scene entities;
     std::map<Id, Id> boarding, lastCollision;
-    void collisions();
+    struct SceneryLog {
+        std::set<PropKey> broken;
+        std::vector<PropKey> order;
+    };
+    std::map<Id, SceneryLog> props;
+    void entry(Connection &, Packet &);
+    void breakProp(Connection &, Packet &);
+    void playback(Connection &, Effect);
     std::set<Id> worlds{0};
     std::set<Id> dead;
     Id era = Now;

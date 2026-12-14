@@ -41,6 +41,8 @@ Close both games and uncheck Local testing to restore normal launch behavior. St
 
 Only connect to trusted servers. ENet does not authenticate the server or encrypt traffic. Downloaded Lua has a limited API, but it can still consume resources and direct game engine operations.
 
+Tap **E** to drive or hold **E** for one second to take the nearest free passenger seat. Passenger entry places you directly in the seat after server approval. Press **E** to leave. Press **T** to chat with players in your instance, **Enter** to send or **Escape** to cancel. Names appear above nearby players. Chat and spawn menus block gameplay input while open.
+
 The sandbox uses **F7** for vehicles and **F8** for equipment. The menu and the server both restrict equipment to the active era. Press the key once, cycle with Left/Right, then press the same key to confirm. F7 previews each model locally. Escape, Backspace, changing menus, losing focus or dying cancels the preview. Confirming removes it before requesting a vehicle from the server. Each player can have one synchronized vehicle. The map shows labeled player arrows and a circle for your own car, even when someone else drives it. The server chooses a random spawn and skin, respawns after three seconds, and broadcasts a clock running at 30 game seconds per real second. All these rules live in [sandbox](Server/packages/sandbox).
 
 ## Writing packages
@@ -51,15 +53,18 @@ Both sides can call `era()` to get the numeric year, 1978 or 2006.
 
 ### Server Lua
 
-Callbacks are `onJoin(player)`, `onLeave(player)`, `onDeath(player)`, `onVehicleHit(player, vehicle, speed)`, `onTick(seconds)` and `onPacket(player, tag, bytes)`. The sender comes from the connection. Validate every request. IDs are numeric, shared between players and entities. Angles use radians. Player spawns and scripted teleports are authoritative.
+Callbacks are `onJoin(player)`, `onLeave(player)`, `onDeath(player)`, `onVehicleHit(player, vehicle, speed)`, `onTick(seconds)` and `onPacket(player, tag, bytes)`. The sender comes from the connection. Validate every request. IDs are numeric, shared between players and entities. Angles use radians. Player spawns and scripted teleports are authoritative. The sandbox uses `onVehicleShot(car, source, model)` and `onExplosionHit(id, source, distance)` to apply damage.
+
+Both client and server packages can define `onDriverEnter(player, car, seat)` and `onPassengerEnter(player, car, seat)`. Return false to veto an attempt. Seat zero is the driver. The client checks first, then the server checks before granting entry. The sandbox leaves both callbacks unset.
 
 | API | Effect |
 | --- | --- |
 | `players()`, `name(player)` | Connected IDs and display names |
-| `spawn(player, skin, x, y, z [, yaw])` | Spawn or revive with full health |
+| `spawn(player, skin, x, y, z [, yaw [, variant]])` | Spawn or revive with full health |
 | `createInstance()`, `deleteInstance(world)` | Allocate a world or delete it and its entities. Residents return to world 0, which cannot be deleted. |
 | `movePlayer(player, world)`, `instance(id)` | Switch worlds or read membership |
-| `vehicle(world, model, x, y, z [, yaw])`, `npc(world, skin, x, y, z [, yaw])` | Return a synchronized entity ID, or nil on rejection |
+| `vehicle(world, model, x, y, z [, yaw])`, `npc(world, skin, x, y, z [, yaw [, variant]])` | Return a synchronized entity ID, or nil on rejection |
+| `swapSkin(id, model, variant)`, `variant(id)` | Set the model and alternate texture flag on a player or NPC, or read the flag |
 | `destroy(id)`, `teleport(id, x, y, z [, yaw])` | Remove a non-player entity or move an entity |
 | `owner(id)`, `position(id)`, `health(id)` | Owner ID (0 means frozen), x/y/z/yaw, normalized health |
 | `equip(player, model)`, `damage(id, amount [, source])` | Grant game equipment or subtract normalized health. Pass a player or vehicle ID from the same instance to trigger impact playback. |
@@ -86,8 +91,11 @@ end
 
 Callbacks are `onInstance(world)`, `onTick(seconds)`, `onFrame(seconds)`, `onPacket(tag, bytes)` and `onHit(target)`. Tags are at most 48 bytes and binary payloads at most 4096 bytes. Use `send(tag, bytes)` to request a server action.
 
+* `onRender(seconds)` runs after `onFrame`. Call `drawText(text, x, y [, size, r, g, b, a, center])` each frame with pixel coordinates, size 8–80 and color channels 0–255. `screenSize()` returns width and height. `worldToScreen(x, y, z)` returns screen x, y and depth or nil.
+* `entityPosition(id)` gives world coordinates. `variant(id)` reports the alternate skin texture.
+* `pushInputBlocker()` returns a token. `popInputBlocker([token])` removes that token or the latest blocker owned by this package. `inputBlocked()` checks the whole stack. Only the package with the top blocker can read `textInput()`.
 * `playerId()`, `instance()`, `position()` report the local player, world and coordinates.
-* `localVehicle(model, x, y, z [, yaw])`, `localNpc(skin, x, y, z [, yaw])` and `destroyLocal(id)` manage up to 16 local entities. Changing worlds clears both local and replicated objects.
+* `localVehicle(model, x, y, z [, yaw])`, `localNpc(skin, x, y, z [, yaw [, variant]])` and `destroyLocal(id)` manage up to 16 local entities. Changing worlds clears both local and replicated objects.
 * `players()` returns a table of player IDs to names in the current instance. `entityModel(id)` and `entityHealth(id)` return nil for absent entities.
 * `createMarker(shape, name [, entityId])` returns a local handle. Use `"arrow"` or `"circle"` and a UTF-8 label of up to 64 bytes without a percent sign. The map shows the name when selected. The PC map has 32 shared item slots.
 * `attachMarker(handle, id)` follows an entity. `setMarkerPosition(handle, x, y, z [, yaw])` detaches it and sets a fixed point. Use `setMarkerName(handle, name)`, `setMarkerShape(handle, shape)` and `destroyMarker(handle)` to edit and remove markers. Instance changes clear all handles.
@@ -95,11 +103,15 @@ Callbacks are `onInstance(world)`, `onTick(seconds)`, `onFrame(seconds)`, `onPac
 
 ### Synchronization and limitations
 
-The server sends changed entity records and removals on an ordered reliable ENet channel. Each client keeps a per-world scene. A world reset clears it before the next snapshot. Vehicle ownership prefers the driver, then passengers, then the nearest living player within range. NPCs use proximity. Server revisions invalidate stale inputs on ownership changes, teleports and respawns. Clients simulate owned entities, and the server checks ownership, seat conflicts, instance, movement bounds and health decreases.
+The server sends changed entity records and removals on an ordered reliable ENet channel. Each client keeps a per-world scene. A world reset clears it before the next snapshot. Vehicle ownership prefers the driver, then the nearest living player within range who is not riding in that vehicle. Passengers cannot control it. NPCs use proximity. Server revisions invalidate stale inputs on ownership changes, teleports and respawns. Clients simulate owned entities, and the server checks ownership, seat conflicts, instance, movement bounds and health decreases.
 
-Protocol 4 requires matching launcher, client and server builds. Replace both sandbox scripts when upgrading. Remote movement interpolates over a simulation tick. Cars and bikes replicate velocity, handling inputs, aggregate damage and up to 20 panel records. Deformation, material, visibility and moving-part transforms travel separately within each record. Unchanged panels reuse the last reliable snapshot.
+Protocol 5 requires matching launcher, client and server builds. Replace both sandbox scripts when upgrading. Remote movement interpolates over a simulation tick. Cars and bikes replicate velocity, handling inputs, aggregate damage and up to 20 panel records. Deformation, material, visibility and moving-part transforms travel separately within each record. Unchanged panels reuse the last reliable snapshot.
 
-Entry, carjacking, exit and diving out trigger native animations before seat correction. The server checks proximity and the entry request before transferring an occupied driver seat. It checks moving vehicles against nearby players on foot using the path between ticks. This approximates the footprint of each model. The sandbox scales damage with speed through `onVehicleHit`.
+Entry, carjacking, exit and diving out trigger native animations before seat correction. The server checks proximity and the entry request before transferring an occupied driver seat. The victim reports a native run-over reaction. After proximity and cooldown checks, observers replay the impact without repeating the collision test. Aim pitch, reloads, projectile launches, blasts and vehicle hit locations are replicated. Local rendering can differ in decal placement and particle timing.
+
+The server accepts a local recovery jump of up to 1,000 world units once per second when the player lands on foot. This allows water recovery and relies on the client to report a valid destination. The server cannot tell a genuine recovery from a fabricated jump within those limits.
+
+Broken static scenery is recorded per instance until deletion or server shutdown. The nearest eligible player within the configured radius (up to 150 units) can report a break. Clients restore broken pieces when a region streams in and reset touched regions when switching instances. Loose fragments and movable prop physics are local.
 
 Player melee uses the paired shove animations. Confirmed hits carry the source for native hit and death reactions. Blood placement uses aim height when available and otherwise defaults to torso height. Each machine simulates animation timing, particles and loose debris locally.
 

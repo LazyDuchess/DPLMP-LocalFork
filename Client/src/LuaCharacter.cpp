@@ -68,10 +68,10 @@ std::tuple<float, float, float> GameCharacter::GetPosition() {
 	return { pos.X, pos.Y, pos.Z };
 }
 
-void GameCharacter::SwapSkin(int animations, int skin) {
+void GameCharacter::SwapSkin(int animations, int skin, bool variant) {
 	Core::ResourceMgr->Acquire(SpooledPackageType::Characters, skin);
 	Core::ResourceMgr->Release(SpooledPackageType::Characters, m_Handle->GetModel());
-	m_Handle->SwapSkin(animations, skin);
+	m_Handle->SwapSkin(animations, int(variant));
 	CCharacter* player = GetPlayerCharacter();
 	if (m_Handle == player)
 		CCharacterCategoryManager::GetInstance()->SetPlayerAvatar(skin);
@@ -89,7 +89,9 @@ void LuaCharacter::Register(sol::state* lua) {
 		"GetHealth", &GameCharacter::GetHealth,
 		"GetPosition", &GameCharacter::GetPosition,
 		"GetRotation", &GameCharacter::GetRotation,
-		"SwapSkin", &GameCharacter::SwapSkin
+		"SwapSkin", [](GameCharacter& actor, int animations, int skin, sol::optional<bool> variant) {
+            actor.SwapSkin(animations, skin, variant.value_or(false));
+        }
 	);
 
 	sol::table charManagerTable = lua->create_named_table("CharacterManager");

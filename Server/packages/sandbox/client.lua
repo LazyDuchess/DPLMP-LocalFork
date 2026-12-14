@@ -33,7 +33,10 @@ local models = {
 
 local preview, myCar, carMarker
 local arrows = {}
+local blocker,editing,draft,lines=nil,false,"",{}
 local function close()
+    if blocker then popInputBlocker(blocker) end
+    blocker,editing,draft=nil,false,""
     if preview then destroyLocal(preview) end
     preview, menu = nil, nil
 end
@@ -42,9 +45,14 @@ function onInstance()
     -- The client has already destroyed all local objects and markers.
     preview, menu = nil, nil
     arrows, carMarker = {}, nil
+    blocker,editing,draft,lines=nil,false,"",{}
 end
 
 function onPacket(tag, data)
+    if tag=="chat" then
+        table.insert(lines,{text=data,age=0})
+        if #lines>6 then table.remove(lines,1) end
+    end
     if tag == "time" then setTime(tonumber(data)) end
     if tag == "myCar" then
         if carMarker then destroyMarker(carMarker) end
@@ -88,7 +96,61 @@ local function show()
     end
 end
 
+local function updateChat()
+    if editing then
+        if menuCancelled() or keyPressed(27) then
+            close()
+        elseif keyPressed(13) then
+            if draft:find("%S") then send("chat",draft) end
+            close()
+        elseif keyPressed(8) then
+            draft = draft:gsub("[\1-\127\194-\244][\128-\191]*$","")
+        else
+            local input = textInput() or ""
+            if #draft+#input<=144 then draft=draft..input end
+        end
+        return true
+    elseif keyPressed(84) and not menuCancelled() and not inputBlocked() then
+        blocker=pushInputBlocker()
+        editing=true
+        textInput() -- discard the opening key
+        return true
+    end
+end
+
+function onRender(dt)
+    local w,h = screenSize()
+    if not w then return end
+    local scale = math.max(14,math.min(24,math.floor(h/48)))
+    local y = h*.26
+    for i=#lines,1,-1 do
+        local line=lines[i]
+        line.age=line.age+dt
+        if editing or line.age<14 then
+            local alpha=editing and 255 or math.min(255,math.floor((14-line.age)*255))
+            drawText(line.text,18,y,scale,239,246,255,alpha)
+            y=y-scale-5
+        end
+    end
+    if editing then drawText("> "..draft.."_",18,h*.26+scale+8,scale,255,214,106) end
+    local x,y,z=position()
+    if not x then return end
+    for id,name in pairs(players()) do
+        if id~=playerId() then
+            local a,b,c=entityPosition(id)
+            if a then
+                local d=math.sqrt((x-a)^2+(y-b)^2+(z-c)^2)
+                if d<45 then
+                    local u,v=worldToScreen(a,b+2.1,c)
+                    if u then drawText(name,u,v-scale,scale,255,255,255,math.min(255,(45-d)*25//1),true) end
+                end
+            end
+        end
+    end
+end
+
 function onFrame()
+    if updateChat() then return end
     if menuCancelled() or keyPressed(27) or keyPressed(8) or (entityHealth(playerId()) or 0)<=0 then
         close()
         return
@@ -100,6 +162,7 @@ function onFrame()
         if confirm then
             send(action, tostring(action=="car" and car or first+item))
         else
+            blocker=pushInputBlocker()
             menu = action
             show()
         end

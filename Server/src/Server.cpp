@@ -81,9 +81,10 @@ void Server::load(const fs::path &config) {
         if (!server.empty()) {
             auto &vm = scripts[name];
             vm = std::make_unique<Script>(name, this, api);
-            vm->bind({"createInstance", "deleteInstance", "movePlayer", "instance", "spawn", "teleport",
-                      "vehicle", "npc", "destroy", "position", "send", "name", "equip", "health", "damage",
-                      "owner", "players", "era"});
+            vm->bind({"createInstance", "deleteInstance", "movePlayer", "instance", "spawn",
+                      "teleport",       "vehicle",        "npc",        "destroy",  "position",
+                      "send",           "name",           "equip",      "health",   "damage",
+                      "owner",          "players",        "era",        "swapSkin", "variant"});
             vm->load(server);
         }
     }
@@ -91,12 +92,12 @@ void Server::load(const fs::path &config) {
 // The launcher needs the level before DPL initializes. No player slot or Lua
 // join event is allocated for this unconnected query on the game port.
 template <Id Era> static int ENET_CALLBACK queryEra(ENetHost *host, void *) {
-    constexpr char query[] = "DPLMP/4 ERA?";
+    constexpr char query[] = "DPLMP/5 ERA?";
     if (host->receivedDataLength != sizeof(query) - 1 ||
         std::memcmp(host->receivedData, query, sizeof(query) - 1) != 0)
         return 0;
     enet_uint8 reply[] = {
-        'D', 'P', 'L', 'M', 'P', '/', '4', ' ', Era == Then ? '7' : '0', Era == Then ? '8' : '6'};
+        'D', 'P', 'L', 'M', 'P', '/', query[6], ' ', Era == Then ? '7' : '0', Era == Then ? '8' : '6'};
     enet_host_send_raw(host, &host->receivedAddress, reply, sizeof(reply));
     return 1;
 }
@@ -147,7 +148,10 @@ void Server::move(Id id, Id world) {
     for (auto &[p, c] : clients)
         if (c.id == id) {
             c.sent.clear();
+            c.sceneryCursor = 0;
+            c.entryCar = 0;
             c.world = world;
+            c.projectiles = 0;
             Packet(Reset).put(world).send(p);
         }
 }
@@ -192,6 +196,7 @@ int Server::api(void *ctx, Script &vm, const char *op, lua_State *L) {
     if (k == "deleteInstance") {
         if (!id || !s.worlds.erase(id))
             return 0;
+        s.props.erase(id);
         for (auto it = s.entities.begin(); it != s.entities.end();) {
             auto &e = (it++)->second;
             if (e.world == id) {
@@ -211,6 +216,7 @@ int Server::api(void *ctx, Script &vm, const char *op, lua_State *L) {
         auto pose = coords(L, 3);
         Id key = s.nextId++;
         s.entities[key] = {key, kind, id, model, 0, 1, 0, pose};
+        s.entities[key].variant = kind == Npc && lua_toboolean(L, 7);
         return result(key);
     }
     if (k == "send") {
@@ -230,6 +236,19 @@ int Server::api(void *ctx, Script &vm, const char *op, lua_State *L) {
     auto &e = it->second;
     if (k == "instance")
         return result(e.world);
+    if (k == "variant") {
+        lua_pushboolean(L, e.variant);
+        return 1;
+    }
+    if (k == "swapSkin" && e.kind != Vehicle) {
+        Id model = integer(L, 2);
+        if (!validModel(e.kind, model))
+            return luaL_error(L, "invalid skin");
+        e.model = model;
+        e.variant = lua_toboolean(L, 3);
+        ++e.revision;
+        return 0;
+    }
     if (k == "owner")
         return result(e.owner);
     if (k == "position") {
@@ -270,6 +289,7 @@ int Server::api(void *ctx, Script &vm, const char *op, lua_State *L) {
         p.health = e.pose.health;
         p.panels = e.pose.panels;
         p.shots = e.pose.shots;
+        p.reloads = e.pose.reloads;
         p.strike = e.pose.strike;
         p.held = e.pose.held;
         e.pose = p;
@@ -294,10 +314,14 @@ int Server::api(void *ctx, Script &vm, const char *op, lua_State *L) {
         Id model = integer(L, 2);
         if (!validModel(Player, model))
             return luaL_error(L, "invalid skin");
+        for (auto &[peer, conn] : s.clients)
+            if (conn.id == id)
+                conn.entryCar = 0;
         s.boarding.erase(id);
         s.lastCollision.erase(id);
         e.pose = coords(L, 3);
         e.model = model;
+        e.variant = lua_toboolean(L, 7);
         e.owner = id;
         e.weapon = 0;
         ++e.revision;
@@ -336,6 +360,20 @@ void Server::receive(Connection &c, Packet &p) {
             scripts.at(name)->call("onPacket", c.id, tag, data);
         return;
     }
+    if (type == Entry || type == Scenery) {
+        p.require((c.budget += type == Entry ? 64 : 4) <= 1200);
+        if (type == Entry)
+            entry(c, p);
+        else
+            breakProp(c, p);
+        return;
+    }
+    if (type == Playback) {
+        p.require((c.budget += 32) <= 1200);
+        if (p.get() == c.world)
+            playback(c, p.effect());
+        return;
+    }
     p.require(type == Input);
     auto id = p.get(), revision = p.get();
 
@@ -363,7 +401,33 @@ void Server::receive(Connection &c, Packet &p) {
             c.lastStrike[id] = tick;
     } else
         pose.target = e.pose.target;
-    if (published->second.pose.distance2(pose) > step * step) {
+    const float displacement = published->second.pose.distance2(pose);
+    if (displacement > step * step) {
+        // Native water recovery can move the player straight to shore in one
+        // frame. Echoing the old position here puts them back in the water.
+        // Only accept the transform, never a seat change into another car,
+        // healing or combat input bundled with the discontinuity.
+        if (id == c.id && e.kind == Player && !pose.car && !pose.seat && displacement <= 1000.f * 1000.f &&
+            (!c.recoveryTick || tick - c.recoveryTick >= rate)) {
+            e.pose.x = pose.x;
+            e.pose.y = pose.y;
+            e.pose.z = pose.z;
+            e.pose.yaw = pose.yaw;
+            e.pose.health = std::min(e.pose.health, pose.health);
+            e.pose.car = e.pose.seat = c.entryCar = 0;
+            e.pose.ride = {};
+            boarding.erase(id);
+            c.recoveryTick = tick;
+        }
+        // Snap observers and invalidate samples queued before the correction.
+        ++e.revision;
+        return;
+    }
+    // Passenger seats are allocated only by Entry. During an approved takeover
+    // the native front-row animation can report seat 1 before seat 0.
+    bool driverGrant = c.entryCar && tick - c.entryTick < rate * 8 && id == c.id;
+    if (pose.car && (pose.car != e.pose.car || pose.seat != e.pose.seat) &&
+        (!driverGrant || c.entryCar != pose.car || pose.seat > 1)) {
         ++e.revision;
         return;
     }
@@ -379,13 +443,16 @@ void Server::receive(Connection &c, Packet &p) {
             ride = e.pose.ride;
         } else {
             boarding.erase(id);
-            if (enter) {
+            if (enter && driverGrant && c.entryCar == ride.car) {
+                bool hijacking = ride.action == Hijack;
                 ride.action = Enter;
-                if (ride.door == 0)
+                if (ride.door == 0 || (ride.door == 1 && (ride.options & 1 || hijacking || !pose.car)))
                     for (auto &[key, other] : entities)
                         if (key != id && other.pose.car == ride.car && !other.pose.seat)
                             ride.action = Hijack;
                 boarding[id] = tick;
+            } else if (enter) {
+                ride = e.pose.ride;
             }
         }
     }
@@ -401,7 +468,7 @@ void Server::receive(Connection &c, Packet &p) {
             if (other != id && x.pose.car == pose.car && x.pose.seat == pose.seat) {
                 if (pose.seat || !boarding.count(id) || tick == boarding.at(id) ||
                     tick - boarding.at(id) > rate * 6 || ride.action != Hijack || ride.car != pose.car ||
-                    ride.door || pose.distance2(car->second.pose) > 64) {
+                    ride.door > 1 || pose.distance2(car->second.pose) > 64) {
                     ++e.revision;
                     return;
                 }
@@ -414,12 +481,14 @@ void Server::receive(Connection &c, Packet &p) {
                 ++x.revision;
                 boarding.erase(other);
             }
-        boarding.erase(id);
+        if (!pose.seat)
+            c.entryCar = 0;
+        // The native slide across the front row visits seat 1 first.
+        if (!pose.seat || ride.action != Hijack || ride.car != pose.car)
+            boarding.erase(id);
     }
-    if (e.kind == Player && e.pose.car && !pose.car) {
-        c.exitedCar = e.pose.car;
-        c.exitTick = tick;
-    }
+    if (e.kind == Vehicle && (pose.buttons & VehicleExploded))
+        pose.health = 0;
     pose.health = std::min(e.pose.health, pose.health);
     e.pose = pose;
 }
@@ -453,7 +522,7 @@ void Server::send(Connection &c) {
         Packet(Upsert)
             .put(id)
             .put(e.kind)
-            .put(e.model)
+            .put(e.model | (Id(e.variant) << 31))
             .put(e.owner)
             .put(e.revision)
             .put(e.weapon)
@@ -467,54 +536,149 @@ void Server::send(Connection &c) {
             .send(c.peer);
         c.sent[id] = e;
     }
+    unsigned remaining = 128;
+    const auto &log = props[c.world].order;
+    while (c.sceneryCursor < log.size()) {
+        auto key = log[c.sceneryCursor++];
+        Packet(Scenery).put(key.first).put(key.second).put(1).send(c.peer);
+        if (!--remaining)
+            break;
+    }
     Packet(EndTick).put(tick).send(c.peer);
 }
-// Sweep from the previous published center to this tick's center. Use
-// measured displacement as a second check against parked cars and warps.
-void Server::collisions() {
-    struct Contact {
-        Id player, car;
-        float speed;
-    };
-    std::vector<Contact> contacts;
-    for (auto &[peer, c] : clients) {
-        if (!c.id)
-            continue;
-        auto &victim = entities.at(c.id);
-        if (!victim.owner || !victim.pose.health || victim.pose.car ||
-            (lastCollision.count(c.id) && tick - lastCollision.at(c.id) < rate))
-            continue;
-        for (auto &[id, old] : c.sent) {
-            // A departing player can still be inside the moving car's footprint.
-            if (id == c.exitedCar && tick - c.exitTick <= rate / 2)
+// A region and a static instance index identify the same piece of scenery
+// after streaming. Never send native addresses to another machine.
+void Server::breakProp(Connection &c, Packet &packet) {
+    auto world = packet.get();
+    PropKey key{packet.get(), packet.get()};
+    auto pos = packet.point();
+    if (world != c.world || key.second >= 4096)
+        return;
+    auto &changes = props[world].broken;
+    bool accepted = changes.count(key);
+    if (!accepted && changes.size() < 32768) {
+        float closest = std::min(150.f, float(radius));
+        closest *= closest;
+        Id owner = 0;
+        // Re-evaluate at the point of mutation. Intact props have no idle
+        // network traffic and broken props no longer require an owner.
+        for (auto &[peer, other] : clients) {
+            if (!other.id || other.world != world)
                 continue;
-            if (old.kind != Vehicle || !entities.count(id))
+            auto &actor = entities.at(other.id);
+            if (!actor.owner || !actor.pose.health || actor.pose.seat)
                 continue;
-            auto &car = entities.at(id);
-            auto &p = car.pose;
-            if (!car.owner || !p.health || car.world != victim.world || car.revision != old.revision)
-                continue;
-            float dx = p.x - old.pose.x, dz = p.z - old.pose.z, d2 = dx * dx + dz * dz;
-            float speed = std::hypot(p.vx, p.vz);
-            if (speed < 4 || d2 < 0.0001f || d2 > std::pow(2 + speed * 3 / rate, 2) ||
-                dx * p.vx + dz * p.vz <= 0)
-                continue;
-            float x = victim.pose.x - old.pose.x, z = victim.pose.z - old.pose.z;
-            float t = std::clamp((x * dx + z * dz) / d2, 0.f, 1.f);
-            float y = old.pose.y + t * (p.y - old.pose.y);
-            if (std::abs(y - victim.pose.y) > 1.7f || std::hypot(x - t * dx, z - t * dz) > 1.4f)
-                continue;
-            contacts.push_back({c.id, id, speed});
-            lastCollision[c.id] = tick;
-            break;
+            auto car = entities.find(actor.pose.car);
+            auto &p = car == entities.end() ? actor.pose : car->second.pose;
+            float d = p.distance2(pos);
+            if (d < closest || (d == closest && other.id < owner)) {
+                closest = d;
+                owner = other.id;
+            }
+        }
+        if (owner == c.id) {
+            changes.insert(key);
+            props[world].order.push_back(key);
+            return; // The ordered broadcast also acknowledges the sender.
         }
     }
-    for (auto hit : contacts)
-        fire("onVehicleHit", hit.player, hit.car, double(hit.speed));
+    Packet(Scenery).put(key.first).put(key.second).put(accepted).send(c.peer);
+}
+void Server::entry(Connection &c, Packet &p) {
+    Id world = p.get(), car = p.get(), seat = p.get(), door = p.get(), options = p.get();
+    auto it = entities.find(car);
+    auto &a = entities.at(c.id);
+    if (world != c.world || seat > 3 || door > 8 || options > 3 || it == entities.end() ||
+        it->second.kind != Vehicle || it->second.world != world || !it->second.pose.health || a.pose.car ||
+        !a.owner || !a.pose.health || a.pose.distance2(it->second.pose) > 64)
+        return;
+    if (seat)
+        for (auto &[id, e] : entities)
+            if (e.pose.car == car && e.pose.seat == seat)
+                return;
+    for (auto &[name, vm] : scripts)
+        if (!vm->call(seat ? "onPassengerEnter" : "onDriverEnter", c.id, car, seat))
+            return;
+    if (!entities.count(car) || c.world != world || entities.at(car).world != world || a.pose.car ||
+        !a.pose.health || !entities.at(car).pose.health)
+        return;
+    if (seat) {
+        auto &v = entities.at(car).pose;
+        a.pose.x = v.x;
+        a.pose.y = v.y;
+        a.pose.z = v.z;
+        a.pose.car = car;
+        a.pose.seat = seat;
+        a.pose.ride = {};
+        ++a.revision;
+        boarding.erase(c.id);
+        c.entryCar = 0;
+    } else {
+        c.entryCar = car;
+        c.entryTick = tick;
+        Packet(Entry).put(car).put(door).put(options).send(c.peer);
+    }
+}
+void Server::playback(Connection &c, Effect fx) {
+    auto &actor = entities.at(c.id);
+    Pose center{fx.x, fx.y, fx.z};
+    if (fx.vehicle) {
+        auto target = entities.find(fx.vehicle);
+        if (fx.type != Round || target == entities.end() || target->second.kind != Vehicle ||
+            target->second.world != c.world || actor.pose.distance2(target->second.pose) > 125 * 125)
+            return;
+        auto &car = target->second.pose;
+        center.x += car.x;
+        center.y += car.y;
+        center.z += car.z;
+    }
+    if (!actor.owner || (!actor.pose.health && fx.type != Blast))
+        return;
+    if (fx.type == RunOver) {
+        // Only the victim's transition into HitByCarMode is conclusive.
+        auto car = entities.find(fx.object);
+        if (car == entities.end() || car->second.kind != Vehicle || car->second.world != c.world ||
+            actor.pose.car || actor.pose.distance2(car->second.pose) > 144 ||
+            (lastCollision.count(c.id) && tick - lastCollision.at(c.id) < rate))
+            return;
+        auto &p = car->second.pose;
+        lastCollision[c.id] = tick;
+        fire("onVehicleHit", c.id, fx.object, double(std::hypot(p.vx, p.vz)));
+    } else if (fx.type == Blast) {
+        if (!c.projectiles || c.launchWorld != c.world || tick - c.launchTick > rate * 10 ||
+            actor.pose.distance2(center) > 40000)
+            return;
+        --c.projectiles;
+        std::map<Id, double> victims;
+        for (auto &[id, e] : entities)
+            if (e.world == c.world && e.pose.health && e.pose.distance2(center) < 8.5f * 8.5f)
+                victims[id] = std::sqrt(e.pose.distance2(center));
+        for (auto [id, d] : victims)
+            fire("onExplosionHit", id, c.id, d);
+    } else {
+        if (actor.pose.distance2(center) > (fx.vehicle ? 225 : 64) || !actor.weapon || fx.object >= 15 ||
+            (actor.weapon != fx.object + 1 && actor.pose.held != fx.object + 1) ||
+            (era == Then) != (fx.object < 7) || (fx.type == Launch) != (fx.object == 6 || fx.object == 13))
+            return;
+        if (fx.vehicle)
+            fire("onVehicleShot", fx.vehicle, c.id, fx.object);
+        if (fx.type == Launch) {
+            if (c.projectiles && tick - c.launchTick < rate / 5)
+                return;
+            if (c.launchWorld != c.world || tick - c.launchTick > rate * 10)
+                c.projectiles = 0;
+            c.launchWorld = c.world;
+            c.launchTick = tick;
+            c.projectiles = std::min(8u, c.projectiles + 1);
+        }
+    }
+    for (auto &[peer, other] : clients)
+        if (other.id && other.id != c.id && other.world == c.world && other.sent.count(c.id))
+            Packet(Playback).put(c.id).effect(fx).send(peer);
 }
 void Server::step() {
     ++tick;
-    collisions();
+
     for (auto &[p, c] : clients)
         if (c.id) {
             auto &e = entities.at(c.id);
@@ -542,7 +706,9 @@ void Server::step() {
                 if (!player.owner || !player.pose.health)
                     continue;
                 auto &p = player.pose;
-                int rank = p.car == id ? (p.seat == 0 ? 2 : 1) : 0;
+                if (p.car == id && p.seat)
+                    continue;
+                int rank = p.car == id ? 2 : 0;
                 float dist = p.distance2(e.pose);
                 if (rank > priority || (rank == priority && dist < best)) {
                     priority = rank;

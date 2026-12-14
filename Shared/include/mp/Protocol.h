@@ -11,10 +11,23 @@
 
 namespace mp {
 using Id = uint32_t;
-constexpr Id Protocol = 0x44504c04, ScriptLimit = 65536, PayloadLimit = 4096;
+constexpr Id Protocol = 0x44504c05, ScriptLimit = 65536, PayloadLimit = 4096;
 constexpr Id Then = 1978, Now = 2006;
 constexpr int levelForEra(Id era) { return era == Then ? 7 : 24; }
-enum Message : Id { Hello, Welcome, Package, Reset, Upsert, Erase, Input, Custom, EndTick };
+enum Message : Id {
+    Hello,
+    Welcome,
+    Package,
+    Reset,
+    Upsert,
+    Erase,
+    Input,
+    Custom,
+    EndTick,
+    Playback,
+    Entry,
+    Scenery
+};
 enum Kind : Id { Player = 1, Vehicle, Npc };
 // Only non-stock panels are transmitted. The fourth column of each
 // affine transform is implicit. Components are in units of 1/1024.
@@ -29,6 +42,7 @@ struct Panel {
     }
 };
 using Panels = std::map<Id, Panel>;
+constexpr Id VehicleExploded = 16;
 enum Action : Id { Strafe = 1, Scared = 2, Crouch = 4, Duck = 8, Aim = 16, Reload = 32 };
 // Entry and exit commands are latched until replaced. A serial prevents a
 // repeated snapshot from restarting the animation.
@@ -46,13 +60,13 @@ struct Pose {
     float pitch = 0, roll = 0;
     Id controls = 0, buttons = 0;
     Panels panels;
-    Id actions = 0, held = 0, shots = 0, strike = 0, target = 0;
+    Id actions = 0, held = 0, shots = 0, reloads = 0, strike = 0, target = 0;
     float vx = 0, vz = 0, aimX = 0, aimY = 0, aimZ = 0;
     Transition ride;
     bool valid() const {
         if (ride.action > Evicted || ride.door > 8 || ride.options > 3)
             return false;
-        if (actions > 63 || held > 15 || buttons > 15 || std::abs(vx) > 100 || std::abs(vz) > 100 ||
+        if (actions > 63 || held > 15 || buttons > 31 || std::abs(vx) > 100 || std::abs(vz) > 100 ||
             !(std::isfinite(vx) && std::isfinite(vz) && std::abs(aimX) < 30000 && std::abs(aimY) < 30000 &&
               std::abs(aimZ) < 30000))
             return false;
@@ -63,8 +77,9 @@ struct Pose {
         return ride == b.ride && x == b.x && y == b.y && z == b.z && yaw == b.yaw && health == b.health &&
                car == b.car && seat == b.seat && pitch == b.pitch && roll == b.roll &&
                controls == b.controls && buttons == b.buttons && panels == b.panels && actions == b.actions &&
-               held == b.held && shots == b.shots && strike == b.strike && target == b.target && vx == b.vx &&
-               vz == b.vz && aimX == b.aimX && aimY == b.aimY && aimZ == b.aimZ;
+               held == b.held && shots == b.shots && reloads == b.reloads && strike == b.strike &&
+               target == b.target && vx == b.vx && vz == b.vz && aimX == b.aimX && aimY == b.aimY &&
+               aimZ == b.aimZ;
     }
     float distance2(const Pose &b) const {
         return (x - b.x) * (x - b.x) + (y - b.y) * (y - b.y) + (z - b.z) * (z - b.z);
@@ -74,19 +89,32 @@ struct Entity {
     Id id = 0, kind = 0, world = 0, model = 0, owner = 0, revision = 1, weapon = 0;
     Pose pose;
     Id grant = 0;
+    bool variant = false;
     std::string name;
     Id impact = 0, source = 0, item = 0;
     // Horizontal vehicle velocity, in tenths of a world unit per second.
     int16_t impulseX = 0, impulseZ = 0;
     bool operator==(const Entity &b) const {
         return revision == b.revision && owner == b.owner && pose == b.pose && weapon == b.weapon &&
-               grant == b.grant && impact == b.impact;
+               variant == b.variant && grant == b.grant && impact == b.impact;
     }
 };
+using PropKey = std::pair<Id, Id>;
 using Scene = std::map<Id, Entity>;
 inline bool validModel(Id kind, Id model) {
     return kind == Vehicle ? model <= 97 && model != 55 : (kind == Npc || kind == Player) && model <= 205;
 }
+// One-shot actions are reliable, ordered and never interpolated or replayed on join.
+enum EffectType : Id { RunOver = 1, Round, Launch, Blast };
+struct Effect {
+    Id type = 0, object = 0;
+    float x = 0, y = 0, z = 0, dx = 0, dy = 0, dz = 0;
+    Id vehicle = 0;
+    bool valid() const {
+        return type >= RunOver && type <= Blast && std::abs(x) < 20000 && std::abs(y) < 20000 &&
+               std::abs(z) < 20000 && std::abs(dx) <= 1000 && std::abs(dy) <= 1000 && std::abs(dz) <= 1000;
+    }
+};
 struct Packet {
     std::string data;
     size_t offset = 0;
@@ -107,6 +135,42 @@ struct Packet {
         for (int i = 0; i < 4; i++)
             n |= Id((uint8_t)data[offset++]) << (8 * i);
         return n;
+    }
+    Packet &point(const Pose &p) {
+        for (float v : {p.x, p.y, p.z}) {
+            Id n;
+            std::memcpy(&n, &v, 4);
+            put(n);
+        }
+        return *this;
+    }
+    Pose point() {
+        Pose p;
+        for (auto v : {&p.x, &p.y, &p.z}) {
+            auto n = get();
+            std::memcpy(v, &n, 4);
+        }
+        require(p.valid());
+        return p;
+    }
+    Packet &effect(const Effect &e) {
+        put(e.type).put(e.object).put(e.vehicle);
+        for (float f : {e.x, e.y, e.z, e.dx, e.dy, e.dz}) {
+            Id n;
+            std::memcpy(&n, &f, 4);
+            put(n);
+        }
+        return *this;
+    }
+    Effect effect() {
+        Effect e{get(), get()};
+        e.vehicle = get();
+        for (float *f : {&e.x, &e.y, &e.z, &e.dx, &e.dy, &e.dz}) {
+            Id n = get();
+            std::memcpy(f, &n, 4);
+        }
+        require(e.valid());
+        return e;
     }
     Packet &str(const std::string &s) {
         put(Id(s.size()));
@@ -154,7 +218,13 @@ struct Packet {
             put(p.ride.serial)
                 .put(p.ride.car)
                 .put(p.ride.action | (p.ride.door << 8) | (p.ride.options << 16));
-            put(p.car).put(p.seat).put(p.actions | (p.held << 8)).put(p.shots).put(p.strike).put(p.target);
+            put(p.car)
+                .put(p.seat)
+                .put(p.actions | (p.held << 8))
+                .put(p.shots)
+                .put(p.reloads)
+                .put(p.strike)
+                .put(p.target);
             for (float f : {p.vx, p.vz, p.aimX, p.aimY, p.aimZ}) {
                 Id n;
                 std::memcpy(&n, &f, 4);
@@ -219,6 +289,7 @@ struct Packet {
             p.actions = flags & 255;
             p.held = flags >> 8;
             p.shots = get();
+            p.reloads = get();
             p.strike = get();
             p.target = get();
             for (auto f : {&p.vx, &p.vz, &p.aimX, &p.aimY, &p.aimZ}) {

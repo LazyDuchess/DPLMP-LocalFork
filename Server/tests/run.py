@@ -13,11 +13,16 @@ with tempfile.TemporaryDirectory() as path:
     probe = tmp / "packages" / "probe"
     probe.mkdir()
     (probe / "server.lua").write_text("""
+function onPassengerEnter(p,car,seat) return seat~=2 end
+function onDriverEnter(p,car,seat) return seat==0 end
 local race = createInstance()
 npc(race, 82, 1, 2, 3)
 vehicle(race, 3, 2, 2, 3)
 function onPacket(p, tag, data)
-    if tag=="move" then
+    if tag=="skin" then
+        swapSkin(p,82,data=="alt")
+        assert(variant(p)==(data=="alt"))
+    elseif tag=="move" then
         movePlayer(p, race)
         teleport(p, 1, 2, 3)
     elseif tag=="return" then deleteInstance(race)
@@ -28,6 +33,7 @@ function onPacket(p, tag, data)
 end
 """)
     (probe / "client.lua").write_text("""
+function onPassengerEnter(p,car,seat) return seat~=3 end
 assert(not os and not io and not require and not load and not dofile and not debug)
 function onPacket(tag, data)
     if tag=="echo" then notify(data) end
@@ -48,8 +54,8 @@ end
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as query:
                 query.settimeout(2)
                 query.connect(("127.0.0.1", port))
-                query.send(b"DPLMP/4 ERA?")
-                assert query.recv(64) == b"DPLMP/4 " + year[-2:].encode()
+                query.send(b"DPLMP/5 ERA?")
+                assert query.recv(64) == b"DPLMP/5 " + year[-2:].encode()
             if setting:
                 subprocess.run([sys.argv[2], str(port), year], check=True, timeout=12)
         finally:

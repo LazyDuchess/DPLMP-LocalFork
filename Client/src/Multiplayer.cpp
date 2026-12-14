@@ -1,6 +1,9 @@
 #include "mp/Session.h"
 #include "Multiplayer.h"
 #include "Core.h"
+#include "TextOverlay.h"
+#include "dpl/GameCamera.h"
+#include "dpl/CPCViewport.h"
 #include "scan.h"
 #include "LuaCharacter.h"
 #include "dpl/CCharacterManager.h"
@@ -10,6 +13,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <set>
+#include <vector>
 
 namespace Multiplayer {
 using namespace mp;
@@ -40,7 +44,7 @@ static void equip(Id item) {
     int wire = 0;
     reinterpret_cast<void(__thiscall *)(Node *, bool *, int *)>(0x49ae73)(&node, &active, &wire);
 }
-static InlineHook messageMelee, takeDamage;
+static InlineHook messageMelee, takeDamage, runMode, shoot, bullet, grenade, rocket, explosion, trace;
 #include "ReplicaState.h"
 #include "MapMarkers.h"
 struct Replica {
@@ -52,7 +56,7 @@ struct Replica {
     Panels panels;
     bool owned = false, isPlayer = false;
     Id rideSerial = 0, impactSerial = 0;
-    float grace = 0;
+    float grace = 0, reaction = 0;
     bool eviction = false;
     AutoPtr<CCharacter, int> actor{};
     std::shared_ptr<VehicleSpawnRequest> vehicle;
@@ -113,6 +117,8 @@ static bool readCar(CVehicle *car, Pose &p) {
     p.health = std::clamp(1.f - damage, 0.f, 1.f);
     return true;
 }
+static std::unique_ptr<Session> session;
+#include "Breakables.h"
 class Adapter final : public Game {
     std::map<Id, Replica> objects;
     Scene local;
@@ -123,6 +129,116 @@ class Adapter final : public Game {
 
   public:
     CCharacter *player = nullptr;
+#include "PlayerInput.h"
+    std::vector<Effect> outgoing;
+    // Pending fragments only exist for the lifetime of this world.
+    struct Fragment {
+        Id owner;
+        Effect launch;
+        DWORD time;
+    };
+    std::vector<Fragment> fragments;
+    void record(const Effect &ev) {
+        if (user && ev.valid() && outgoing.size() < 24)
+            outgoing.push_back(ev);
+    }
+    void launched(Id owner, const Effect &ev) {
+        if (fragments.size() >= 32)
+            fragments.erase(fragments.begin());
+        fragments.push_back({owner, ev, GetTickCount()});
+        if (owner == user)
+            record(ev);
+    }
+    bool detonation(Vector4 p) {
+        auto best = fragments.end();
+        float distance = 200 * 200;
+        for (auto it = fragments.begin(); it != fragments.end(); ++it) {
+            auto &f = it->launch;
+            float t = (GetTickCount() - it->time) * .001f;
+            if (t > 10)
+                continue;
+            float x = p.X - f.x, y = p.Y - f.y, z = p.Z - f.z;
+            float length = f.dx * f.dx + f.dy * f.dy + f.dz * f.dz;
+            float a = std::max(0.f, (x * f.dx + y * f.dy + z * f.dz) / std::max(.001f, length));
+            float d = x * x + y * y + z * z;
+            if (d > 40000)
+                continue;
+            float error = d - a * a * length + .01f * d;
+            if (error < distance) {
+                best = it;
+                distance = error;
+            }
+        }
+        if (best == fragments.end())
+            return false;
+        bool remote = best->owner != user;
+        fragments.erase(best);
+        if (!remote)
+            record({Blast, 0, p.X, p.Y, p.Z});
+        return remote;
+    }
+    Id carFor(void *physics) {
+        for (auto &[id, r] : objects)
+            if (physics && r.car() && body(r.controller) == physics && !local.count(id))
+                return id;
+        return 0;
+    }
+    void roundHit(Effect fx, void *physics) {
+        // Keep the shot relative to the hit car as it moves between ticks.
+        if (auto car = carFor(physics)) {
+            auto &p = objects.at(car).displayed;
+            fx.x -= p.x;
+            fx.y -= p.y;
+            fx.z -= p.z;
+            fx.vehicle = car;
+        }
+        record(fx);
+    }
+    void playback(Id id, const Effect &ev) override {
+        auto it = objects.find(id);
+        if (it == objects.end() || !it->second.isPlayer)
+            return;
+        auto ch = it->second.character;
+        Vector4 pos(ev.x, ev.y, ev.z, 1), dir(ev.dx, ev.dy, ev.dz, 0);
+        auto mgr = *reinterpret_cast<void **>(0x70c6c8);
+        if (ev.type == RunOver) {
+            auto car = objects.find(ev.object);
+            if (!ch || car == objects.end() || !car->second.car() || ch->GetVehicle())
+                return;
+            auto physics = body(car->second.controller);
+            auto state = reinterpret_cast<char *>(ch) + 0x190;
+            if (!physics || field<CCharacter *>(state, 4) != ch ||
+                runMode.m_Result != InjectionResult::Success)
+                return;
+            // Enter the committed mode directly, bypassing local collision thresholds.
+            runMode.thiscall(state, &dir, static_cast<Vector4 *>(nullptr), physics);
+            it->second.reaction = .65f;
+        } else if (mgr && ev.type == Blast && explosion.m_Result == InjectionResult::Success) {
+            explosion.thiscall(mgr, pos, 2.f, 8.5f, 6, 2, 0);
+        } else if (mgr && ch && ev.object < 15 && (ev.object < 7) == (era == Then)) {
+            if (ev.type == Round && ev.object != 6 && ev.object != 13 &&
+                bullet.m_Result == InjectionResult::Success) {
+                // Replay the actual post-spread ray through the native vehicle damage/decal path.
+                if (ev.vehicle) {
+                    auto car = objects.find(ev.vehicle);
+                    if (car == objects.end() || !car->second.car())
+                        return;
+                    auto &p = car->second.displayed;
+                    pos.X += p.x;
+                    pos.Y += p.y;
+                    pos.Z += p.z;
+                }
+                bullet.thiscall(mgr, pos, dir, ev.object, ch, 0, 1, 0);
+            } else if (ev.type == Launch && ev.object == 6 && grenade.m_Result == InjectionResult::Success) {
+                launched(id, ev);
+                grenade.thiscall(mgr, pos, dir);
+            } else if (ev.type == Launch && ev.object == 13 && rocket.m_Result == InjectionResult::Success) {
+                launched(id, ev);
+                rocket.thiscall(mgr, &pos, dir, ch, 0);
+            }
+        }
+    }
+    void localLaunch(const Effect &e) { launched(user, e); }
     bool isPlayer(CCharacter *ch) const {
         if (!ch)
             return false;
@@ -130,6 +246,39 @@ class Adapter final : public Game {
             if (r.isPlayer && r.character == ch)
                 return true;
         return false;
+    }
+    // Some automatic fire paths skip TakeDamage on network characters.
+    // Use the nearest standing/crouched replica along the actual spread ray,
+    // bounded by the first surface in the game's own physics trace.
+    void automaticHit(Vector4 start, Vector4 dir, float limit) {
+        if (!(limit > 0) || hits.size() >= 32)
+            return;
+        float len = std::sqrt(dir.X * dir.X + dir.Y * dir.Y + dir.Z * dir.Z);
+        if (!(len > .001f))
+            return;
+        float best = std::min(limit, 100.f);
+        Id victim = 0;
+        for (auto &[id, r] : objects) {
+            auto ch = r.character;
+            if (!r.isPlayer || !ch || ch == player || ch->GetVehicle() || ch->GetHealth() <= 0)
+                continue;
+            auto p = ch->GetMatrix()->pos;
+            float height = (r.ped.input.actions & Crouch) ? 1.15f : 1.8f;
+            for (float h = .27f; h <= height; h += .31f) {
+                float x = p.X - start.X, y = p.Y + h - start.Y, z = p.Z - start.Z;
+                float t = (x * dir.X + y * dir.Y + z * dir.Z) / len;
+                float d = x * x + y * y + z * z - t * t;
+                if (t <= 0 || d > .09f)
+                    continue;
+                float entry = t - std::sqrt(.09f - d);
+                if (entry < best) {
+                    victim = id;
+                    best = entry;
+                }
+            }
+        }
+        if (victim)
+            hits.push_back(victim);
     }
     bool shot(CCharacter *ch, CCharacter *attacker) {
         if (!attacker || attacker == ch || !isPlayer(attacker))
@@ -212,17 +361,6 @@ class Adapter final : public Game {
                 reinterpret_cast<void *(__thiscall *)(void *, Id *, Id, Matrix *)>(0x4de902)(fx, token,
                                                                                              0x168d0a97, &m);
             }
-        } else if (!e.item && a.car() && !ch->GetVehicle()) {
-            auto physics = body(a.controller);
-            if (!physics || ch->GetHealth() <= 0)
-                return;
-            // HitByCar's final flag suppresses a second local damage roll.
-            Vector4 velocity(e.impulseX * .1f, 0, e.impulseZ * .1f, 0);
-            auto state = reinterpret_cast<char *>(ch) + 0x190;
-            if (field<CCharacter *>(state, 4) != ch)
-                return;
-            reinterpret_cast<void(__thiscall *)(void *, Vector4 *, Vector4 *, void *, bool)>(0x51f4ea)(
-                state, &velocity, nullptr, physics, true);
         }
     }
     void controls(CHandling *h, const Drive &d) {
@@ -234,7 +372,7 @@ class Adapter final : public Game {
     }
     void step(CCharacter *ch) {
         for (auto &[id, r] : objects) {
-            if (r.character != ch || !r.ped.active || r.grace > 0)
+            if (r.character != ch || !r.ped.active || r.grace > 0 || r.reaction > 0)
                 continue;
             auto &p = r.ped.input;
             if (r.owned) {
@@ -328,29 +466,43 @@ class Adapter final : public Game {
         objects.erase(it);
     }
     void reset() override {
+        props.reset();
+        Overlay::labels.clear();
+        typing.clear();
+        sinceE = requestedCar = 0;
+        waitForRelease = false;
         while (!objects.empty())
             erase(objects.begin()->first);
         handles.clear();
         user = 0;
         local.clear();
         hits.clear();
+        outgoing.clear();
+        fragments.clear();
         held.clear();
     }
     void frame(CCharacter *ch) {
         player = ch;
-        for (auto &[id, r] : objects)
+        Overlay::labels.clear();
+        if (!blocked())
+            typing.clear();
+        for (auto &[id, r] : objects) {
             r.grace = std::max(0.f, r.grace - Core::DeltaTime);
+            r.reaction = std::max(0.f, r.reaction - Core::DeltaTime);
+        }
         pressed.clear();
         DWORD pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &pid);
         cancelled = !ch || pid != GetCurrentProcessId() || Core::IsGamePaused() || ch->GetHealth() <= 0;
-        for (int key : {8, 27, 37, 38, 39, 40, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123}) {
+        for (int key :
+             {8, 13, 27, 37, 38, 39, 40, 84, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123}) {
             if (pid == GetCurrentProcessId() && (GetAsyncKeyState(key) & 0x8000)) {
                 if (held.insert(key).second)
                     pressed.insert(key);
             } else
                 held.erase(key);
         }
+        entryFrame();
         for (auto &[id, e] : local)
             apply(e, 0);
     }
@@ -365,6 +517,7 @@ class Adapter final : public Game {
         r.isPlayer = e.kind == Player;
         if (e.kind == Vehicle)
             r.displayed = e.pose;
+        bool wasOwner = r.owned;
         r.owned = e.owner == self;
         r.model = e.model;
         const auto &p = e.pose;
@@ -376,14 +529,22 @@ class Adapter final : public Game {
             if (!r.car())
                 return;
             r.controller = handling(r.car());
-            if (e.owner != self || (changed && self)) {
+            if (r.owned && wasOwner && r.revision && r.impactSerial != e.impact) {
+                // Preserve the owner's native deformation and decal updates.
+                auto &damage = field<float>(r.car(), 0x574);
+                damage = std::max(damage, 1.f - p.health - field<float>(r.car(), 0x578));
+            } else if (e.owner != self || (changed && self)) {
                 place(r.car(), p);
                 if (r.controller && !r.owned && e.owner)
                     drive(r.controller, p);
                 restorePanels(r.car(), p, r.panels);
+                if ((p.buttons & VehicleExploded || p.health == 0) && !field<uint8_t>(r.car(), 0x45c) &&
+                    r.revision != e.revision)
+                    r.car()->Explode();
                 if (changed)
                     r.drive = {};
             }
+            r.impactSerial = e.impact;
             r.revision = e.revision;
             return;
         }
@@ -412,6 +573,7 @@ class Adapter final : public Game {
             if (!r.ped.active || (changed && (r.owned || !r.ped.input.health))) {
                 r.ped.input = p;
                 r.ped.shots = p.shots;
+                r.ped.reloads = p.reloads;
                 r.ped.strike = p.strike;
                 r.ped.active = true;
             }
@@ -420,7 +582,9 @@ class Adapter final : public Game {
         }
         GameCharacter actor(ch);
         if (mine && changed && ch->GetModel() != int(e.model))
-            actor.SwapSkin(e.model, e.model);
+            actor.SwapSkin(e.model, e.model, e.variant);
+        // Rendering reads this selector independently of the model and animation set.
+        field<int>(ch, 0x790) = int(e.variant);
         if (mine && e.weapon && r.grant != e.grant)
             equip(e.weapon);
         r.grant = e.grant;
@@ -432,6 +596,8 @@ class Adapter final : public Game {
         bool animating = animateRide(r, ch, p, mine);
         if (changed || e.owner != self || (mine && r.eviction)) {
             auto car = p.car && objects.count(p.car) ? objects.at(p.car).car() : nullptr;
+            if (mine && p.car && !car && p.seat)
+                return; // wait for streamed vehicle before sampling
             if (!animating && ch->GetVehicle() && ch->GetVehicle() != car)
                 ch->EjectFromVehicle();
             if (!animating && car && !ch->GetVehicle()) {
@@ -444,7 +610,7 @@ class Adapter final : public Game {
                 actor.Revive();
             if (!animating)
                 r.eviction = false;
-            if (!animating && !car && !(mine && hit)) {
+            if (!animating && !car && !r.reaction && !(mine && hit)) {
                 actor.SetPosition(p.x, p.y, p.z);
                 actor.SetRotation(0, sinf(p.yaw / 2), 0, cosf(p.yaw / 2));
             }
@@ -462,6 +628,8 @@ class Adapter final : public Game {
             if (!r.car() || !readCar(r.car(), p))
                 return false;
             readDrive(p, r.drive);
+            if (field<uint8_t>(r.car(), 0x45c))
+                p.buttons |= VehicleExploded;
             readPanels(r.car(), p);
             r.panels = p.panels;
             return true;
@@ -485,7 +653,9 @@ class Adapter final : public Game {
                 if (x.car() == car && !local.count(id)) {
                     p.car = id;
                     auto driver = *reinterpret_cast<CCharacter **>(reinterpret_cast<char *>(car) + 0x4e4);
-                    p.seat = driver == ch ? 0 : std::clamp(int(ch->GetVehicleDoor()), 1, 8);
+                    p.seat = passenger() && e.pose.car == id ? e.pose.seat
+                             : driver == ch                  ? 0
+                                                             : std::clamp(int(ch->GetVehicleDoor()), 1, 8);
                     break;
                 }
         }
@@ -493,6 +663,17 @@ class Adapter final : public Game {
     }
     int api(const char *key, lua_State *L) override {
         std::string_view op(key);
+        if (op == "textInput")
+            return textInput(L);
+        if (op == "drawText")
+            return draw(L);
+        if (op == "worldToScreen")
+            return project(L);
+        if (op == "screenSize") {
+            lua_pushinteger(L, Overlay::width);
+            lua_pushinteger(L, Overlay::height);
+            return 2;
+        }
         if (op.find("Marker") != std::string_view::npos)
             return markerApi(op, L);
         if (op == "menuCancelled") {
@@ -536,6 +717,7 @@ class Adapter final : public Game {
                 return 0;
             Id id = localId++;
             local[id] = {id, kind, 0, model, 0, 1, 0, p};
+            local[id].variant = kind == Npc && lua_toboolean(L, 6);
             lua_pushinteger(L, id);
             return 1;
         }
@@ -543,6 +725,20 @@ class Adapter final : public Game {
     }
 };
 static Adapter game;
+bool InputBlocked() { return game.blocked(); }
+bool IsPassenger() { return game.passenger(); }
+static InlineHook setFov;
+static void __fastcall viewportFov(void *viewport, void *, float radians) {
+    if (radians > .3f && radians < 2.9f)
+        Overlay::fov = radians;
+    setFov.thiscall(viewport, radians);
+}
+static void __fastcall staticImpact(void *mgr, void *, void *data) {
+    if (session && session->self && data && field<void *>(data, 0x3c))
+        game.props.smash(mgr, data);
+    else
+        smashStatic.thiscall(mgr, data);
+}
 static InlineHook carInput, bikeInput, characterStep, fireWeapon, addTargets;
 static InlineHook attackMode, receiveMode, enterVehicle, exitVehicle;
 static void __fastcall chooseAttack(void *state, void *) {
@@ -574,6 +770,8 @@ static void __fastcall chooseReaction(void *state, void *) {
     clip = saved;
 }
 static void __fastcall enterUpdate(CCharacter *ch, void *, CVehicle *car, int door, bool hijack, bool flag) {
+    if (game.defer(ch, car, door, hijack, flag))
+        return;
     bool pending = field<uint8_t>(ch, 0x7b1);
     enterVehicle.thiscall(ch, car, door, hijack, flag);
     if (!pending && field<uint8_t>(ch, 0x7b1))
@@ -586,9 +784,89 @@ static void __fastcall exitUpdate(CCharacter *ch, void *, int reason, bool first
     if (!pending && field<uint8_t>(ch, 0x7b2) && (reason == 0 || reason == 5))
         game.captureRide(ch, car, reason == 5 ? Bail : Leave, 0, Id(first) | (Id(second) << 1));
 }
+// The native collision test runs on the victim. Only a successful transition
+// is sent, including the impulse selected by that simulation.
+static void __fastcall runUpdate(void *state, void *, Vector4 *impulse, Vector4 *contact, void *physics) {
+    auto ch = field<CCharacter *>(state, 4);
+    Id car = game.carFor(physics);
+    if (car && ch != game.player && game.isPlayer(ch))
+        return;
+    runMode.thiscall(state, impulse, contact, physics);
+    if (car && ch == game.player && impulse && field<int>(state, 8) == 30)
+        game.record({RunOver, car, 0, 0, 0, impulse->X, impulse->Y, impulse->Z});
+}
+static CCharacter *shooter = nullptr;
+struct RayContact {
+    float distance = 0;
+    void *body = nullptr;
+};
+static thread_local RayContact *surface = nullptr;
+static int __fastcall traceUpdate(void *world, void *ray, void *result, int flags, float radius, void *ignore,
+                                  void *filter, int group) {
+    int hit = trace.fastcall<int>(world, ray, result, flags, radius, ignore, filter, group);
+    if (surface && result) {
+        surface->distance = field<float>(result, 4);
+        surface->body = field<void *>(result, 0x20);
+        surface = nullptr;
+    }
+    return hit;
+}
+static void __fastcall shootUpdate(void *mgr, void *, Vector4 start, Vector4 dir, CWeapon *w, CCharacter *who,
+                                   float spread, void *info) {
+    auto old = shooter;
+    shooter = who;
+    shoot.thiscall(mgr, start, dir, w, who, spread, info);
+    shooter = old;
+}
+static void __fastcall bulletUpdate(void *mgr, void *, Vector4 start, Vector4 dir, Id model, CCharacter *who,
+                                    void *info, int flag, int extra) {
+    auto actor = who ? who : shooter;
+    if (actor && game.isPlayer(actor)) {
+        if (actor != game.player)
+            return;
+    }
+    auto old = shooter;
+    shooter = actor;
+    auto before = game.hits.size();
+    auto previous = surface;
+    RayContact contact;
+    bool automatic = model == 3 || model == 4 || (model >= 9 && model <= 12) || model == 14;
+    surface = actor && actor == game.player ? &contact : nullptr;
+    bullet.thiscall(mgr, start, dir, model, who, info, flag, extra);
+    surface = previous;
+    if (actor && actor == game.player) {
+        game.roundHit({Round, model, start.X, start.Y, start.Z, dir.X, dir.Y, dir.Z}, contact.body);
+        if (automatic && game.hits.size() == before && contact.distance > 0)
+            game.automaticHit(start, dir, contact.distance);
+    }
+    shooter = old;
+}
+static void __fastcall launchUpdate(void *mgr, void *, Vector4 start, Vector4 dir) {
+    if (shooter && game.isPlayer(shooter)) {
+        if (shooter != game.player)
+            return;
+        game.localLaunch({Launch, 6, start.X, start.Y, start.Z, dir.X, dir.Y, dir.Z});
+    }
+    grenade.thiscall(mgr, start, dir);
+}
+static void __fastcall rocketUpdate(void *mgr, void *, Vector4 *start, Vector4 dir, CCharacter *who,
+                                    void *car) {
+    if (start && who && game.isPlayer(who)) {
+        if (who != game.player)
+            return;
+        game.localLaunch({Launch, 13, start->X, start->Y, start->Z, dir.X, dir.Y, dir.Z});
+    }
+    rocket.thiscall(mgr, start, dir, who, car);
+}
+static void __fastcall blastUpdate(void *mgr, void *, Vector4 pos, float power, float radius, int model,
+                                   int size, void *car) {
+    if (model == 6 && size == 2 && game.detonation(pos))
+        return;
+    explosion.thiscall(mgr, pos, power, radius, model, size, car);
+}
 static void __fastcall damageUpdate(CCharacter *ch, void *, float amount, Vector4 *origin, int *model,
                                     bool flag, CCharacter *attacker) {
-    if (model && amount > 0 && game.shot(ch, attacker))
+    if (model && (amount > 0 || shooter) && game.shot(ch, shooter ? shooter : attacker))
         return;
     takeDamage.thiscall(ch, amount, origin, model, flag, attacker);
 }
@@ -620,6 +898,15 @@ static void __fastcall mapUpdate(void *manager, void *, void *map) {
         game.mapItems(map);
 }
 void InstallHooks() {
+    smashStatic = InlineHook::Create(0x533952, staticImpact);
+    setFov = InlineHook::Create(0x5effd2, viewportFov);
+    trace = InlineHook::Create(0x5c6fd3, traceUpdate);
+    runMode = InlineHook::Create(0x51db3f, runUpdate);
+    shoot = InlineHook::Create(0x52ee12, shootUpdate);
+    bullet = InlineHook::Create(0x52d228, bulletUpdate);
+    grenade = InlineHook::Create(0x52eda0, launchUpdate);
+    rocket = InlineHook::Create(0x52ecf9, rocketUpdate);
+    explosion = InlineHook::Create(0x52e55e, blastUpdate);
     attackMode = InlineHook::Create(0x519e50, chooseAttack);
     receiveMode = InlineHook::Create(0x51a025, chooseReaction);
     enterVehicle = InlineHook::Create(0x4ebf46, enterUpdate);
@@ -632,7 +919,7 @@ void InstallHooks() {
     fireWeapon = InlineHook::Create(0x525268, weaponUpdate);
     addTargets = InlineHook::Create(0x47454b, mapUpdate);
 }
-static std::unique_ptr<Session> session;
+
 void Option(const std::string &value) {
     if (value == "-era=78")
         era = Then;
@@ -666,6 +953,10 @@ void Update(CCharacter *player, float dt) {
         return;
     try {
         game.frame(player);
+        game.props.frame(*session);
+        for (auto &e : game.outgoing)
+            session->emit(e);
+        game.outgoing.clear();
         session->update(dt);
         for (auto id : game.hits)
             for (auto &[name, vm] : session->scripts)

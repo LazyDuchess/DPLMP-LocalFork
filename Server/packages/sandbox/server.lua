@@ -7,10 +7,12 @@ local points = {
     {4563.16,19.669,-539.35,1.601}
 }
 local cars, deaths, equipped, cooldown, hits = {}, {}, {}, {}, {}
+local nextChat={}
 local elapsed, clock, last = 0, 12*3600, -1
 
 local function respawn(id)
-    spawn(id, skins[math.random(#skins)], table.unpack(points[math.random(#points)]))
+    local p = points[math.random(#points)]
+    spawn(id, skins[math.random(#skins)], p[1],p[2],p[3],p[4],math.random(2)==2)
     deaths[id], equipped[id] = nil, nil
 end
 
@@ -20,6 +22,7 @@ function onJoin(id)
 end
 
 function onLeave(id)
+    nextChat[id]=nil
     if cars[id] then destroy(cars[id]) end
     cars[id], deaths[id], equipped[id], cooldown[id], hits[id] = nil,nil,nil,nil,nil
 end
@@ -40,11 +43,28 @@ function onTick(dt)
     end
 end
 
+function onVehicleShot(car, source, model)
+    damage(car, 0.025, source)
+end
+
+function onExplosionHit(id, source, distance)
+    local amount = math.min(1, (8.5-distance)/5)
+    if id==source then damage(id,amount) else damage(id,amount,source) end
+end
+
 function onVehicleHit(id, car, speed)
     if not deaths[id] then damage(id, math.min(1, speed/32), car) end
 end
 
 function onPacket(id, tag, data)
+    if tag=="chat" then
+        if #data>144 or not data:find("%S") or data:find("%c") or (nextChat[id] or 0)>elapsed then return end
+        nextChat[id]=elapsed+.5
+        for _,other in ipairs(players()) do
+            if instance(other)==instance(id) then send(other,"chat",name(id)..": "..data) end
+        end
+        return
+    end
     local n = tonumber(data)
     if not n or n<0 or n>0x7fffffff or n%1 ~= 0 or deaths[id] or health(id) <= 0 then return end
     if tag == "car" and n>=0 and n<=97 and n~=55 then
@@ -56,13 +76,15 @@ function onPacket(id, tag, data)
         if cars[id] then send(id, "myCar", tostring(cars[id])) end
     elseif tag == "equip" and n>=first and n<=lastItem then
         equip(id,n)
-        equipped[id] = true
+        equipped[id] = n
     elseif tag == "hit" and equipped[id] and n~=id and instance(n)==instance(id) then
         if (hits[id] or 0)>elapsed then return end
         local x,y,z = position(id)
         local a,b,c = position(n)
         if (a-x)^2+(b-y)^2+(c-z)^2 <= 100^2 then
-            hits[id] = elapsed+0.15
+            local model = equipped[id]
+            local automatic = model==3 or model==4 or (model>=9 and model<=12) or model==14
+            hits[id] = elapsed+(automatic and 0.05 or 0.15)
             damage(n,0.25,id)
         end
     end

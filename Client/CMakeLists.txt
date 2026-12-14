@@ -58,6 +58,7 @@ target_include_directories(DPLMPClient
 
 target_link_libraries(DPLMPClient PRIVATE 
     d3d9
+    gdi32
     glm
     lua::lua
     sol2

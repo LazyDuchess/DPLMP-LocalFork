@@ -1,6 +1,7 @@
 #pragma once
 #include "Protocol.h"
 #include "Script.h"
+#include <vector>
 namespace mp {
 // The render cursor never feeds back into authoritative state or input.
 struct Motion {
@@ -55,6 +56,9 @@ struct Motion {
 };
 struct Game {
     virtual ~Game() = default;
+    virtual void scenery(PropKey, bool) {}
+    virtual void driveSeat(Id, Id, Id) {}
+    virtual void playback(Id, const Effect &) {}
     virtual void reset() {}
     virtual void erase(Id) {}
     virtual void apply(const Entity &, Id) {}
@@ -81,6 +85,11 @@ class Session {
     Session(Game &, const std::string &, int, const std::string &, Id era);
     ~Session();
     Session(const Session &) = delete;
+    std::vector<std::pair<Id, Script *>> blockers;
+    Id nextBlocker = 1;
+    bool requestEntry(Id car, Id seat, Id door, Id options);
+    void breakProp(PropKey key, const Pose &pos);
+    void emit(const Effect &e);
     void update(double dt);
     void send(const std::string &, const std::string &, const std::string &);
 };

@@ -81,16 +81,19 @@ class Script {
             throw std::runtime_error(name + ": " +
                                      (lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "load failed"));
     }
-    template <typename... T> void call(const char *event, const T &...args) {
+    template <typename... T> bool call(const char *event, const T &...args) {
         if (failed)
-            return;
+            return true;
+        bool allow = true;
         // Push event names and potentially large strings inside the protected
         // call too. A script that exhausted its quota must not panic the host.
         auto dispatch = [&] {
             lua_getglobal(L, event);
             if (lua_isfunction(L, -1)) {
                 (push(args), ...);
-                lua_call(L, sizeof...(args), 0);
+                lua_call(L, sizeof...(args), 1);
+                allow = !lua_isboolean(L, -1) || lua_toboolean(L, -1);
+                lua_pop(L, 1);
             }
         };
         lua_sethook(L, limit, LUA_MASKCOUNT, 200000);
@@ -104,7 +107,9 @@ class Script {
                     lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "error");
             lua_pop(L, 1);
             failed = true;
+            return false;
         }
+        return allow;
     }
 };
 using Scripts = std::map<std::string, std::unique_ptr<Script>>;

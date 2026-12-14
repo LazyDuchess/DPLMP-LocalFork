@@ -39,6 +39,44 @@ int Session::api(void *context, Script &vm, const char *key, lua_State *L) {
         c.send(vm.name, {tag, a}, {data, b});
         return 0;
     }
+    if (op == "pushInputBlocker") {
+        if (c.blockers.size() >= 64)
+            return luaL_error(L, "blocker limit");
+        c.blockers.push_back({c.nextBlocker++, &vm});
+        lua_pushinteger(L, c.blockers.back().first);
+        return 1;
+    }
+    if (op == "popInputBlocker") {
+        Id token = Id(luaL_optinteger(L, 1, 0));
+        for (auto i = c.blockers.rbegin(); i != c.blockers.rend(); ++i)
+            if (i->second == &vm && (!token || i->first == token)) {
+                c.blockers.erase(std::next(i).base());
+                break;
+            }
+        return 0;
+    }
+    if (op == "inputBlocked") {
+        lua_pushboolean(L, !c.blockers.empty());
+        return 1;
+    }
+    if (op == "textInput" && (c.blockers.empty() || c.blockers.back().second != &vm))
+        return 0;
+    if (op == "entityPosition") {
+        auto i = c.scene.find(Id(luaL_checkinteger(L, 1)));
+        if (i == c.scene.end())
+            return 0;
+        auto &p = i->second.pose;
+        for (float v : {p.x, p.y, p.z})
+            lua_pushnumber(L, v);
+        return 3;
+    }
+    if (op == "variant") {
+        auto it = c.scene.find(Id(luaL_checkinteger(L, 1)));
+        if (it == c.scene.end())
+            return 0;
+        lua_pushboolean(L, it->second.variant);
+        return 1;
+    }
     if (op == "era") {
         lua_pushinteger(L, c.era);
         return 1;
@@ -87,17 +125,43 @@ void Session::receive(Packet &p) {
         p.require(!tick && !scripts.count(name) && scripts.size() < 32);
         auto &vm = scripts[name];
         vm = std::make_unique<Script>(name, this, api);
-        vm->bind({"send",          "era",          "playerId",          "instance",      "keyPressed",
-                  "notify",        "setTime",      "localVehicle",      "localNpc",      "destroyLocal",
-                  "position",      "players",      "entityModel",       "entityHealth",  "createMarker",
-                  "destroyMarker", "attachMarker", "setMarkerPosition", "setMarkerName", "setMarkerShape",
-                  "menuCancelled"});
+        vm->bind({"send",
+                  "variant",
+                  "era",
+                  "playerId",
+                  "instance",
+                  "keyPressed",
+                  "notify",
+                  "setTime",
+                  "localVehicle",
+                  "localNpc",
+                  "destroyLocal",
+                  "position",
+                  "players",
+                  "entityModel",
+                  "entityHealth",
+                  "createMarker",
+                  "destroyMarker",
+                  "attachMarker",
+                  "setMarkerPosition",
+                  "setMarkerName",
+                  "setMarkerShape",
+                  "menuCancelled",
+                  "drawText",
+                  "screenSize",
+                  "worldToScreen",
+                  "entityPosition",
+                  "pushInputBlocker",
+                  "popInputBlocker",
+                  "inputBlocked",
+                  "textInput"});
         vm->load(code);
         return;
     }
     if (type == Reset) {
         world = p.get();
         scene.clear();
+        blockers.clear();
         last.clear();
         motion.clear();
         game.reset();
@@ -115,6 +179,8 @@ void Session::receive(Packet &p) {
         e.kind = p.get();
         e.world = world;
         e.model = p.get();
+        e.variant = (e.model >> 31) != 0;
+        e.model &= 0x7fffffff;
         e.owner = p.get();
         e.revision = p.get();
         e.weapon = p.get();
@@ -144,6 +210,20 @@ void Session::receive(Packet &p) {
         else
             cursor.aim();
         scene[e.id] = e;
+    } else if (type == Entry) {
+        Id car = p.get(), door = p.get(), options = p.get();
+        if (scene.count(car) && scene.at(car).kind == Vehicle && door <= 8 && options <= 3 &&
+            blockers.empty())
+            game.driveSeat(car, door, options);
+    } else if (type == Scenery) {
+        PropKey key{p.get(), p.get()};
+        p.require(key.second < 4096);
+        game.scenery(key, p.get() != 0);
+    } else if (type == Playback) {
+        Id id = p.get();
+        auto ev = p.effect();
+        if (scene.count(id) && id != self)
+            game.playback(id, ev);
     } else if (type == EndTick) {
         tick = p.get();
         for (auto &[name, vm] : scripts)
@@ -154,6 +234,23 @@ void Session::receive(Packet &p) {
             scripts.at(name)->call("onPacket", tag, data);
     } else
         throw std::runtime_error("Unknown server message");
+}
+bool Session::requestEntry(Id car, Id seat, Id door, Id options) {
+    if (!self || !server || !blockers.empty())
+        return false;
+    for (auto &[name, vm] : scripts)
+        if (!vm->call(seat ? "onPassengerEnter" : "onDriverEnter", self, car, seat))
+            return false;
+    Packet(Entry).put(world).put(car).put(seat).put(door).put(options).send(server);
+    return true;
+}
+void Session::breakProp(PropKey key, const Pose &pos) {
+    if (self && server && key.second < 4096 && pos.valid())
+        Packet(Scenery).put(world).put(key.first).put(key.second).point(pos).send(server);
+}
+void Session::emit(const Effect &e) {
+    if (server && self && e.valid())
+        Packet(Playback).put(world).effect(e).send(server);
 }
 void Session::update(double dt) {
     ENetEvent ev{};
@@ -192,6 +289,10 @@ void Session::update(double dt) {
             render(e);
     for (auto &[name, vm] : scripts)
         vm->call("onFrame", dt);
+    for (auto &[name, vm] : scripts)
+        vm->call("onRender", dt);
+    blockers.erase(std::remove_if(blockers.begin(), blockers.end(), [](auto &b) { return b.second->failed; }),
+                   blockers.end());
     elapsed += dt;
     if (elapsed < 1.0 / rate)
         return;

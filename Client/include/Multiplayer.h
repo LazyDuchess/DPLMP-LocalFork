@@ -4,6 +4,8 @@ class CCharacter;
 namespace Multiplayer {
 void Option(const std::string &);
 int StartupLevel();
+bool InputBlocked();
+bool IsPassenger();
 void InstallHooks();
 void Start();
 void Update(CCharacter *, float);

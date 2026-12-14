@@ -8,6 +8,7 @@
 #include <fstream>
 #include <algorithm>
 
+#include "TextOverlay.inl"
 namespace D3DHooks {
 
     bool ExtractMode = false;
@@ -66,7 +67,7 @@ namespace D3DHooks {
             HRESULT compileResult = D3DCompile(hlsl.c_str(), hlsl.size(), "Shader", NULL, NULL, "main", "ps_3_0", 0 , 0, &compiledShader, &errors);
             if (!SUCCEEDED(compileResult)) {
                 printf("Shader compilation FAILED!\n");
-                printf((const char*)errors->GetBufferPointer());
+                printf("%s", (const char*)errors->GetBufferPointer());
                 printf("\n");
             }
             HRESULT result = createPixelShaderHook.stdcall<HRESULT>(device, compiledShader->GetBufferPointer(), ppShader);
@@ -119,6 +120,7 @@ namespace D3DHooks {
 
     static HRESULT __stdcall EndScene_Hook(IDirect3DDevice9* device) {
         ExtractMode = false;
+        Overlay::render(device);
         HRESULT res = endSceneHook.stdcall<HRESULT>(device);
         if (positionPending) {
             positionPending = false;

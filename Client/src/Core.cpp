@@ -107,13 +107,17 @@ namespace Core {
 	}
 
 	static void __fastcall PlayerDriverBehaviour_Step_Hook(CPlayerDriverBehaviour* me) {
-		if (IsGamePaused() || !PlayerSpawned) {
+		if (Multiplayer::IsPassenger()) {
+			me->AquaticCollisionCheck();
+			return;
+		}
+		if (IsGamePaused() || !PlayerSpawned || Multiplayer::InputBlocked()) {
 			CVehicle* veh = me->GetCharacter()->GetVehicle();
 			if (veh != nullptr) {
 				CHandling* handling = nullptr;
 				veh->GetHandling(&handling);
 				float manip[] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
-				handling->SendManipulationPacket(manip);
+				if (handling) handling->SendManipulationPacket(manip);
 			}
 			me->AquaticCollisionCheck();
 			return;

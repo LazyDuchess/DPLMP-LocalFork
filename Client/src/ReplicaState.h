@@ -110,8 +110,16 @@ struct PedState {
     Pose input;
     bool active = false;
     CWeapon prop{};
+    bool requestingReload = false;
+    Id reloads = 0;
     Id drawn = 0, shots = 0, strike = 0, actions = 0;
     void capture(CCharacter *ch) {
+        input.pitch = std::clamp(field<float>(ch, 0x408), -3.14f, 3.14f);
+        // Capture both the input edge and the native automatic reload timer.
+        bool request = field<uint8_t>(ch, 0x79e) != 0 || field<int>(ch, 0x190 + 0x74) > 0;
+        if (request && !requestingReload)
+            ++input.reloads;
+        requestingReload = request;
         auto v = ch->GetVelocity();
         input.vx = v->X;
         input.vz = v->Z;
@@ -181,8 +189,18 @@ struct PedState {
             reinterpret_cast<void(__thiscall *)(CCharacter *, Vector4 *)>(0x4e8750)(ch, &point);
         } else if (target && (actions & Aim))
             reinterpret_cast<void(__thiscall *)(void *)>(0x520574)(target);
-        if ((p.actions & Reload) && !(actions & Reload))
-            ch->ReloadWeapon();
+        // The target point alone only turns an AI character horizontally.
+        field<float>(ch, 0x404) = field<float>(ch, 0x408) = p.pitch;
+        if (p.reloads != reloads && ch->ValidWeapon()) {
+            auto w = ch->GetWeapon();
+            if (w && w->pData) {
+                // A replica may still have a full magazine after a dropped draw animation.
+                if (w->CurrentAmmo >= w->pData->AmmoSize[0] && w->CurrentAmmo > 0)
+                    --w->CurrentAmmo;
+                ch->ReloadWeapon();
+                reloads = p.reloads;
+            }
+        }
         if (!p.held)
             shots = p.shots;
         if (p.shots != shots && ch->ValidWeapon()) {
