@@ -2,12 +2,44 @@
 #include "Protocol.h"
 #include "Script.h"
 #include <vector>
+#include <deque>
 namespace mp {
 // The render cursor never feeds back into authoritative state or input.
 struct Motion {
     Pose from, shown;
+    std::deque<Pose> snapshots;
+    double phase = 0;
+    // Consume tick snapshots at a continuous rate. Keep a tick in reserve
+    // for late packets instead of restarting a lerp on every arrival.
+    void enqueue(const Pose &p) {
+        if (snapshots.empty())
+            snapshots.push_back(shown);
+        snapshots.push_back(p);
+        if (snapshots.size() > 5) {
+            snapshots.pop_front();
+            phase = 0;
+        }
+    }
+    const Pose &buffered(double ticks) {
+        if (snapshots.size() < 2)
+            return shown;
+        phase = std::min(double(snapshots.size() - 1), phase + ticks * (snapshots.size() > 3 ? 1.05 : 1.0));
+        if (phase < 0)
+            return shown;
+        while (phase >= 1 && snapshots.size() > 1) {
+            snapshots.pop_front();
+            phase -= 1;
+        }
+        if (snapshots.size() == 1)
+            return shown = snapshots.front();
+        from = snapshots.front();
+        age = 0;
+        return advance(snapshots[1], phase);
+    }
     double age = 0;
     void start(const Pose &p) {
+        snapshots.clear();
+        phase = -1;
         from = shown = p;
         age = 0;
     }
@@ -26,6 +58,7 @@ struct Motion {
         shown.y = mix(from.y, to.y);
         shown.z = mix(from.z, to.z);
         shown.vx = mix(from.vx, to.vx);
+        shown.vy = mix(from.vy, to.vy);
         shown.vz = mix(from.vz, to.vz);
         if (from.actions & to.actions & Aim) {
             shown.aimX = mix(from.aimX, to.aimX);
@@ -56,6 +89,8 @@ struct Motion {
 };
 struct Game {
     virtual ~Game() = default;
+    virtual bool displayedPosition(Id, Pose &) { return false; }
+    virtual void propMotion(PropKey, const LooseProp &) {}
     virtual void scenery(PropKey, bool) {}
     virtual void driveSeat(Id, Id, Id) {}
     virtual void playback(Id, const Effect &) {}
@@ -88,7 +123,9 @@ class Session {
     std::vector<std::pair<Id, Script *>> blockers;
     Id nextBlocker = 1;
     bool requestEntry(Id car, Id seat, Id door, Id options);
-    void breakProp(PropKey key, const Pose &pos);
+    void breakProp(PropKey key, const Pose &pos, const LooseProp *body = nullptr, bool explosive = false);
+    void moveProp(PropKey key, Id generation, const Pose &pose);
+    Id tickRate() const { return rate; }
     void emit(const Effect &e);
     void update(double dt);
     void send(const std::string &, const std::string &, const std::string &);

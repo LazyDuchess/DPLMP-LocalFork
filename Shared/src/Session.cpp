@@ -65,7 +65,8 @@ int Session::api(void *context, Script &vm, const char *key, lua_State *L) {
         auto i = c.scene.find(Id(luaL_checkinteger(L, 1)));
         if (i == c.scene.end())
             return 0;
-        auto &p = i->second.pose;
+        Pose displayed;
+        const auto &p = c.game.displayedPosition(i->first, displayed) ? displayed : i->second.pose;
         for (float v : {p.x, p.y, p.z})
             lua_pushnumber(L, v);
         return 3;
@@ -212,13 +213,22 @@ void Session::receive(Packet &p) {
         scene[e.id] = e;
     } else if (type == Entry) {
         Id car = p.get(), door = p.get(), options = p.get();
-        if (scene.count(car) && scene.at(car).kind == Vehicle && door <= 8 && options <= 3 &&
+        if (scene.count(car) && scene.at(car).kind == Vehicle && door <= 8 && options <= 4 &&
             blockers.empty())
             game.driveSeat(car, door, options);
     } else if (type == Scenery) {
         PropKey key{p.get(), p.get()};
         p.require(key.second < 4096);
         game.scenery(key, p.get() != 0);
+    } else if (type == PropMotion) {
+        PropKey key{p.get(), p.get()};
+        LooseProp state;
+        state.owner = p.get();
+        state.generation = p.get();
+        state.force = float(p.get()) / 100.f;
+        p.require(key.second < 4096 && state.force <= 100000);
+        state.pose = p.rigid();
+        game.propMotion(key, state);
     } else if (type == Playback) {
         Id id = p.get();
         auto ev = p.effect();
@@ -226,6 +236,9 @@ void Session::receive(Packet &p) {
             game.playback(id, ev);
     } else if (type == EndTick) {
         tick = p.get();
+        for (auto &[id, e] : scene)
+            if (e.kind == Vehicle && e.owner && e.owner != self)
+                motion.at(id).enqueue(e.pose);
         for (auto &[name, vm] : scripts)
             vm->call("onTick", 1.0 / rate);
     } else if (type == Custom) {
@@ -244,9 +257,20 @@ bool Session::requestEntry(Id car, Id seat, Id door, Id options) {
     Packet(Entry).put(world).put(car).put(seat).put(door).put(options).send(server);
     return true;
 }
-void Session::breakProp(PropKey key, const Pose &pos) {
-    if (self && server && key.second < 4096 && pos.valid())
-        Packet(Scenery).put(world).put(key.first).put(key.second).point(pos).send(server);
+void Session::breakProp(PropKey key, const Pose &pos, const LooseProp *body, bool explosive) {
+    if (!self || !server || key.second >= 4096 || !pos.valid())
+        return;
+    Packet p(Scenery);
+    p.put(world).put(key.first).put(key.second).point(pos).put(explosive);
+    if (body && body->pose.valid() && std::isfinite(body->force))
+        p.put(Id(std::clamp(body->force * 100.f, 1.f, 10000000.f))).rigid(body->pose);
+    else
+        p.put(0);
+    p.send(server);
+}
+void Session::moveProp(PropKey key, Id generation, const Pose &pose) {
+    if (self && server && key.second < 4096 && pose.valid())
+        Packet(PropMotion).put(world).put(key.first).put(key.second).put(generation).rigid(pose).send(server);
 }
 void Session::emit(const Effect &e) {
     if (server && self && e.valid())
@@ -277,7 +301,8 @@ void Session::update(double dt) {
         if (e.owner == self || !e.owner)
             return game.apply(e, self);
         Entity view = e;
-        view.pose = motion.at(e.id).advance(e.pose, dt * rate);
+        view.pose = e.kind == Vehicle ? motion.at(e.id).buffered(dt * rate)
+                                      : motion.at(e.id).advance(e.pose, dt * rate);
         game.apply(view, self);
     };
     // Materialize cars first so passengers can resolve their seat immediately.

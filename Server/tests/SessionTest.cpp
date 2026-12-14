@@ -14,6 +14,8 @@ struct Mock : Game {
     bool sawChat = false;
     Id entry = 0;
     std::map<PropKey, bool> props;
+    std::map<PropKey, LooseProp> loose;
+    void propMotion(PropKey k, const LooseProp &p) override { loose[k] = p; }
     void driveSeat(Id id, Id, Id) override { entry = id; }
     void scenery(PropKey key, bool value) override { props[key] = value; }
     int times = 0, resets = 0, key = 0;
@@ -24,6 +26,7 @@ struct Mock : Game {
     void reset() override {
         ++resets;
         props.clear();
+        loose.clear();
         changes.clear();
         markers.clear();
         preview = 0;
@@ -107,6 +110,16 @@ int main(int argc, char **argv) {
         if (mid.x != 2 || mid.vx != 1 || mid.controls != 0x3200ce || std::abs(mid.yaw) < 3 ||
             !(cursor.advance(right, .5) == right))
             throw std::runtime_error("interpolation");
+        cursor.start(left);
+        cursor.enqueue(right);
+        auto next = right;
+        next.x = 8;
+        cursor.enqueue(next);
+        if (cursor.buffered(.5).x != 0 || cursor.buffered(1).x != 2 || cursor.buffered(.75).x != 5)
+            throw std::runtime_error("jitter buffer discarded a tick");
+        cursor.start(left);
+        if (cursor.buffered(1).x != left.x)
+            throw std::runtime_error("stale car after correction");
         Pose base;
         base.panels[0] = {{1024, 0, 0, 0, 1024, 0, 0, 0, 1024, 0, 0, 0}, true};
         Packet full(Input), delta(Input);
@@ -222,17 +235,47 @@ int main(int argc, char **argv) {
         b.send("probe", "echo", "veto");
         wait("server entry veto", [&] { return y.note == "veto" && !b.scene.at(bob).pose.car; });
         b.requestEntry(car, 1, 1, 0);
+        wait("passenger approved before boarding",
+             [&] { return y.entry == car && !b.scene.at(bob).pose.car; });
+        y.entry = 0;
+        a->requestEntry(car, 1, 1, 0);
+        a->send("probe", "echo", "reserved");
+        wait("another rider cannot take the reserved seat", [&] { return x.note == "reserved" && !x.entry; });
+        seat.ride = {1, car, Enter, 1};
+        y.changes[bob] = seat;
+        y.changes[bob].car = y.changes[bob].seat = 0;
+        wait("passenger approach before seat assignment", [&] {
+            auto &p = a->scene.at(bob).pose;
+            return p.ride.action == Enter && p.ride.door == 1 && !p.car;
+        });
+        y.changes[bob] = seat;
+        seat.ride = {};
         wait("passenger without control",
              [&] { return b.scene.at(car).owner != bob && b.scene.at(bob).pose.car == car; });
+        y.changes.clear();
         a->requestEntry(car, 0, 0, 0);
         wait("driver approval", [&] { return x.entry == car; });
         seat.seat = 0;
         x.changes[alice] = seat;
         wait("driver priority",
              [&] { return a->scene.at(car).owner == alice && a->scene.at(alice).pose.car == car; });
+        LooseProp falling;
+        falling.force = 50;
+        falling.pose.vy = 6;
+        a->breakProp({7, 14}, {0, 0, 0}, &falling);
+        wait("driver priority for physical prop",
+             [&] { return y.loose[{7, 14}].owner == alice && x.loose[{7, 14}].owner == alice; });
+        falling.pose.roll = 1.2f;
+        falling.pose.x = 4;
+        falling.pose.aimZ = 3;
+        a->moveProp({7, 14}, x.loose.at({7, 14}).generation, falling.pose);
+        wait("prop rotation, translation and velocity",
+             [&] { return y.loose.at({7, 14}).pose == falling.pose; });
+        b.moveProp({7, 14}, 1, {});
         auto moved = a->scene.at(car).pose;
         moved.z = 5;
         moved.health = .6f;
+        moved.vy = 3.f;
         moved.pitch = .3f;
         moved.roll = .4f;
         moved.controls = 0x1234ff;
@@ -269,7 +312,7 @@ int main(int argc, char **argv) {
         x.changes.clear();
         auto leave = b.scene.at(bob).pose;
         leave.z = moved.z; // passenger exits next to the moved car
-        leave.ride = {1, car, Leave, 1};
+        leave.ride = {2, car, Leave, 1};
         leave.car = leave.seat = 0;
         y.changes[bob] = leave;
         wait("passenger exit", [&] { return a->scene.at(bob).pose.ride.action == Leave; });
@@ -281,7 +324,7 @@ int main(int argc, char **argv) {
         });
         b.requestEntry(car, 0, 1, 1);
         wait("hijack approved", [&] { return y.entry == car; });
-        leave.ride = {2, car, Enter, 1, 1};
+        leave.ride = {3, car, Enter, 1, 1};
         y.changes[bob] = leave;
         wait("occupied driver entry", [&] { return b.scene.at(bob).pose.ride.action == Hijack; });
         leave.car = car;
@@ -315,20 +358,25 @@ int main(int argc, char **argv) {
         });
         y.changes.clear();
         leave.car = 0;
-        leave.ride = {3, car, Bail};
+        leave.ride = {4, car, Bail};
         y.changes[bob] = leave;
         wait("moving exit", [&] { return a->scene.at(bob).pose.ride.action == Bail; });
         y.changes.clear();
         a->send("probe", "far", "");
         b.send("probe", "far", "");
+        wait("unowned prop retains transform", [&] {
+            auto &p = x.loose.at({7, 14});
+            return !p.owner && !p.pose.vy && p.pose.x == 4;
+        });
         wait("frozen car", [&] { return !b.scene.at(car).owner && !b.scene.at(car).pose.vz; });
         press(118);
         if (!x.preview)
             throw std::runtime_error("preview before world change");
         a->send("probe", "move", "");
         wait("instance isolation", [&] {
-            return x.props.empty() && a->world == 1 && a->scene.size() == 3 && !a->scene.count(car) &&
-                   !b.scene.count(alice) && x.resets == 2 && !x.preview && !x.markers.count(bob);
+            return x.props.empty() && x.loose.empty() && a->world == 1 && a->scene.size() == 3 &&
+                   !a->scene.count(car) && !b.scene.count(alice) && x.resets == 2 && !x.preview &&
+                   !x.markers.count(bob);
         });
         wait("NPC proximity ownership", [&] {
             for (auto &[id, entity] : a->scene)
@@ -338,8 +386,8 @@ int main(int argc, char **argv) {
         });
         a->send("probe", "return", "");
         wait("delete instance returns to default", [&] {
-            return x.props[{5, 32}] && a->world == 0 && a->scene.size() == 3 && a->scene.count(car) &&
-                   b.scene.count(alice);
+            return x.props[{5, 32}] && x.loose[{7, 14}].pose.x == 4 && a->world == 0 &&
+                   a->scene.size() == 3 && a->scene.count(car) && b.scene.count(alice);
         });
         wait("own car marker restored after instance change",
              [&] { return x.markers[car] == "circle:BX-9 Racer" && !y.markers.count(car); });
@@ -359,6 +407,13 @@ int main(int argc, char **argv) {
         a->send("probe", "origin", "");
         b.send("probe", "origin", "");
         wait("same arena", [&] { return b.scene.at(alice).pose.x == 0 && a->scene.at(bob).pose.x == 0; });
+        a->send("probe", "strip", "");
+        wait("strip from another package",
+             [&] { return !b.scene.at(alice).weapon && !a->scene.at(alice).weapon; });
+        a->send("sandbox", "hit", std::to_string(bob));
+        a->send("sandbox", "equip", std::to_string(item - 1));
+        wait("stripped player cannot deal stale damage",
+             [&] { return b.scene.at(alice).weapon == item && b.scene.at(bob).pose.health == 1; });
         auto ped = a->scene.at(alice).pose;
         ped.actions = Strafe | Aim | Crouch;
         ped.vx = 2;
@@ -435,7 +490,11 @@ int main(int argc, char **argv) {
             return !v.pose.health && v.source == bob && v.item == item &&
                    b.scene.at(alice).impact == v.impact;
         });
-        wait("Lua respawn", [&] { return b.scene.at(alice).pose.health > 0; });
+        wait("Lua respawn empty handed and stationary", [&] {
+            auto &e = b.scene.at(alice);
+            return e.pose.health > 0 && !e.weapon && !e.pose.held && !e.pose.vx && !e.pose.vz &&
+                   !e.pose.shots;
+        });
         a->send("probe", "origin", "");
         b.send("probe", "far", "");
         wait("projectile range setup",
@@ -444,12 +503,15 @@ int main(int argc, char **argv) {
         a->send("sandbox", "equip", std::to_string(explosive));
         wait("launcher granted", [&] { return b.scene.at(alice).weapon == explosive + 1; });
         auto number = y.count;
-        a->emit({Blast, 0, 0, 0, 0});
-        a->emit({Launch, explosive, 0, 1, 0, 0, 0, 25});
-        wait("projectile and no unsolicited explosion",
-             [&] { return y.count == number + 1 && y.lastFx.type == Launch && y.lastFx.dz == 25; });
-        a->emit({Blast, 0, 0, 0, 0});
-        a->emit({Blast, 0, 0, 0, 0});
+        a->emit({Blast, 0, 0, 0, 0, 0, 0, 0, 0, 42});
+        a->emit({Launch, explosive, 0, 1, 0, 0, 0, 25, 0, 42});
+        a->emit({Blast, 0, 0, 0, 0, 0, 0, 0, 0, 41});
+        wait("projectile and no unsolicited explosion", [&] {
+            return y.count == number + 1 && y.lastFx.type == Launch && y.lastFx.dz == 25 &&
+                   y.lastFx.serial == 42;
+        });
+        a->emit({Blast, 0, 0, 0, 0, 0, 0, 0, 0, 42});
+        a->emit({Blast, 0, 0, 0, 0, 0, 0, 0, 0, 42});
         wait("one blast per projectile", [&] {
             return !b.scene.at(targetCar).pose.health && y.count == number + 2 && y.lastFx.type == Blast &&
                    !b.scene.at(alice).pose.health && b.scene.at(bob).pose.health == .5f;

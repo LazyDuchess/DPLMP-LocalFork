@@ -11,7 +11,7 @@
 
 namespace mp {
 using Id = uint32_t;
-constexpr Id Protocol = 0x44504c05, ScriptLimit = 65536, PayloadLimit = 4096;
+constexpr Id Protocol = 0x44504c06, ScriptLimit = 65536, PayloadLimit = 4096;
 constexpr Id Then = 1978, Now = 2006;
 constexpr int levelForEra(Id era) { return era == Then ? 7 : 24; }
 enum Message : Id {
@@ -26,7 +26,8 @@ enum Message : Id {
     EndTick,
     Playback,
     Entry,
-    Scenery
+    Scenery,
+    PropMotion
 };
 enum Kind : Id { Player = 1, Vehicle, Npc };
 // Only non-stock panels are transmitted. The fourth column of each
@@ -61,14 +62,14 @@ struct Pose {
     Id controls = 0, buttons = 0;
     Panels panels;
     Id actions = 0, held = 0, shots = 0, reloads = 0, strike = 0, target = 0;
-    float vx = 0, vz = 0, aimX = 0, aimY = 0, aimZ = 0;
+    float vx = 0, vy = 0, vz = 0, aimX = 0, aimY = 0, aimZ = 0;
     Transition ride;
     bool valid() const {
         if (ride.action > Evicted || ride.door > 8 || ride.options > 3)
             return false;
         if (actions > 63 || held > 15 || buttons > 31 || std::abs(vx) > 100 || std::abs(vz) > 100 ||
-            !(std::isfinite(vx) && std::isfinite(vz) && std::abs(aimX) < 30000 && std::abs(aimY) < 30000 &&
-              std::abs(aimZ) < 30000))
+            !(std::abs(vy) <= 100 && std::isfinite(vx) && std::isfinite(vz) && std::abs(aimX) < 30000 &&
+              std::abs(aimY) < 30000 && std::abs(aimZ) < 30000))
             return false;
         return std::abs(x) < 20000 && std::abs(y) < 20000 && std::abs(z) < 20000 && std::abs(yaw) < 100 &&
                health >= 0 && health <= 1 && seat <= 8 && std::abs(pitch) <= 4 && std::abs(roll) <= 4;
@@ -78,8 +79,8 @@ struct Pose {
                car == b.car && seat == b.seat && pitch == b.pitch && roll == b.roll &&
                controls == b.controls && buttons == b.buttons && panels == b.panels && actions == b.actions &&
                held == b.held && shots == b.shots && reloads == b.reloads && strike == b.strike &&
-               target == b.target && vx == b.vx && vz == b.vz && aimX == b.aimX && aimY == b.aimY &&
-               aimZ == b.aimZ;
+               target == b.target && vx == b.vx && vy == b.vy && vz == b.vz && aimX == b.aimX &&
+               aimY == b.aimY && aimZ == b.aimZ;
     }
     float distance2(const Pose &b) const {
         return (x - b.x) * (x - b.x) + (y - b.y) * (y - b.y) + (z - b.z) * (z - b.z);
@@ -100,6 +101,13 @@ struct Entity {
     }
 };
 using PropKey = std::pair<Id, Id>;
+// Physical scenery uses the static region/index for identity. aimXYZ holds
+// angular velocity here. No native pointers or physics handles cross the wire.
+struct LooseProp {
+    Pose pose;
+    float force = 0;
+    Id owner = 0, generation = 1, version = 1;
+};
 using Scene = std::map<Id, Entity>;
 inline bool validModel(Id kind, Id model) {
     return kind == Vehicle ? model <= 97 && model != 55 : (kind == Npc || kind == Player) && model <= 205;
@@ -109,7 +117,7 @@ enum EffectType : Id { RunOver = 1, Round, Launch, Blast };
 struct Effect {
     Id type = 0, object = 0;
     float x = 0, y = 0, z = 0, dx = 0, dy = 0, dz = 0;
-    Id vehicle = 0;
+    Id vehicle = 0, serial = 0;
     bool valid() const {
         return type >= RunOver && type <= Blast && std::abs(x) < 20000 && std::abs(y) < 20000 &&
                std::abs(z) < 20000 && std::abs(dx) <= 1000 && std::abs(dy) <= 1000 && std::abs(dz) <= 1000;
@@ -153,8 +161,29 @@ struct Packet {
         require(p.valid());
         return p;
     }
+    Packet &rigid(const Pose &p) {
+        return point(p)
+            .point({p.pitch, p.yaw, p.roll})
+            .point({p.vx, p.vy, p.vz})
+            .point({p.aimX, p.aimY, p.aimZ});
+    }
+    Pose rigid() {
+        auto p = point(), r = point(), v = point(), w = point();
+        p.pitch = r.x;
+        p.yaw = r.y;
+        p.roll = r.z;
+        p.vx = v.x;
+        p.vy = v.y;
+        p.vz = v.z;
+        p.aimX = w.x;
+        p.aimY = w.y;
+        p.aimZ = w.z;
+        require(p.valid() && std::abs(p.yaw) <= 4 && std::abs(w.x) <= 100 && std::abs(w.y) <= 100 &&
+                std::abs(w.z) <= 100);
+        return p;
+    }
     Packet &effect(const Effect &e) {
-        put(e.type).put(e.object).put(e.vehicle);
+        put(e.type).put(e.object).put(e.vehicle).put(e.serial);
         for (float f : {e.x, e.y, e.z, e.dx, e.dy, e.dz}) {
             Id n;
             std::memcpy(&n, &f, 4);
@@ -165,6 +194,7 @@ struct Packet {
     Effect effect() {
         Effect e{get(), get()};
         e.vehicle = get();
+        e.serial = get();
         for (float *f : {&e.x, &e.y, &e.z, &e.dx, &e.dy, &e.dz}) {
             Id n = get();
             std::memcpy(f, &n, 4);
@@ -191,7 +221,7 @@ struct Packet {
         }
         if (kind == Vehicle) {
             put(p.controls).put(p.buttons);
-            for (float f : {p.vx, p.vz}) {
+            for (float f : {p.vx, p.vy, p.vz}) {
                 Id n;
                 std::memcpy(&n, &f, 4);
                 put(n);
@@ -242,7 +272,7 @@ struct Packet {
         if (kind == Vehicle) {
             p.controls = get();
             p.buttons = get();
-            for (float *f : {&p.vx, &p.vz}) {
+            for (float *f : {&p.vx, &p.vy, &p.vz}) {
                 Id n = get();
                 std::memcpy(f, &n, 4);
             }

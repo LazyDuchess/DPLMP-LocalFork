@@ -103,6 +103,7 @@ namespace Core {
 	}
 
 	static void __fastcall RenderCharacters_Hook(void* me, void* _, void* viewport) {
+		Multiplayer::CaptureViewport(viewport);
 		renderCharactersHook.thiscall(me, viewport);
 	}
 

@@ -21,6 +21,9 @@ static CCharacter* GetPlayerCharacter() {
 void GameCharacter::Revive() {
 	m_Handle->SetHealth(1.0f);
 	m_Handle->ForceIdleMode();
+    Vector4 stop(0, 0, 0, 0);
+    m_Handle->Walk(&stop, false, false);
+    *m_Handle->GetVelocity() = stop;
 	m_Handle->SetDeadState(0);
 
 	CCharacter* player = GetPlayerCharacter();

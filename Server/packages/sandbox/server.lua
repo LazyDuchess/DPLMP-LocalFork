@@ -6,14 +6,15 @@ local points = {
     {-2189.33,0.068,3788,-1.638},
     {4563.16,19.669,-539.35,1.601}
 }
-local cars, deaths, equipped, cooldown, hits = {}, {}, {}, {}, {}
+local cars, deaths, cooldown, hits = {}, {}, {}, {}
 local nextChat={}
 local elapsed, clock, last = 0, 12*3600, -1
 
 local function respawn(id)
     local p = points[math.random(#points)]
     spawn(id, skins[math.random(#skins)], p[1],p[2],p[3],p[4],math.random(2)==2)
-    deaths[id], equipped[id] = nil, nil
+    stripWeapons(id)
+    deaths[id], hits[id] = nil, nil
 end
 
 function onJoin(id)
@@ -24,7 +25,7 @@ end
 function onLeave(id)
     nextChat[id]=nil
     if cars[id] then destroy(cars[id]) end
-    cars[id], deaths[id], equipped[id], cooldown[id], hits[id] = nil,nil,nil,nil,nil
+    cars[id], deaths[id], cooldown[id], hits[id] = nil,nil,nil,nil
 end
 
 function onDeath(id)
@@ -76,13 +77,13 @@ function onPacket(id, tag, data)
         if cars[id] then send(id, "myCar", tostring(cars[id])) end
     elseif tag == "equip" and n>=first and n<=lastItem then
         equip(id,n)
-        equipped[id] = n
-    elseif tag == "hit" and equipped[id] and n~=id and instance(n)==instance(id) then
+    elseif tag == "hit" and n~=id and instance(n)==instance(id) then
+        local model = equippedWeapon(id)
+        if not model then return end
         if (hits[id] or 0)>elapsed then return end
         local x,y,z = position(id)
         local a,b,c = position(n)
         if (a-x)^2+(b-y)^2+(c-z)^2 <= 100^2 then
-            local model = equipped[id]
             local automatic = model==3 or model==4 or (model>=9 and model<=12) or model==14
             hits[id] = elapsed+(automatic and 0.05 or 0.15)
             damage(n,0.25,id)

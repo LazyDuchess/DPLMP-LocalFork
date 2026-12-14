@@ -22,6 +22,9 @@ function onPacket(p, tag, data)
     if tag=="skin" then
         swapSkin(p,82,data=="alt")
         assert(variant(p)==(data=="alt"))
+    elseif tag=="strip" then
+        stripWeapons(p)
+        assert(not equippedWeapon(p))
     elseif tag=="move" then
         movePlayer(p, race)
         teleport(p, 1, 2, 3)
@@ -54,8 +57,8 @@ end
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as query:
                 query.settimeout(2)
                 query.connect(("127.0.0.1", port))
-                query.send(b"DPLMP/5 ERA?")
-                assert query.recv(64) == b"DPLMP/5 " + year[-2:].encode()
+                query.send(b"DPLMP/6 ERA?")
+                assert query.recv(64) == b"DPLMP/6 " + year[-2:].encode()
             if setting:
                 subprocess.run([sys.argv[2], str(port), year], check=True, timeout=12)
         finally:

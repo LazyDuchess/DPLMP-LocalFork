@@ -9,10 +9,12 @@ struct Connection {
     ENetPeer *peer = nullptr;
     Id id = 0, world = 0, budget = 0, waiting = 0;
     std::string name;
-    Id launchTick = 0, launchWorld = 0, projectiles = 0;
+    Id launchTick = 0;
+    std::map<Id, std::pair<Id, Pose>> projectiles;
     Scene sent;
-    Id entryCar = 0, entryTick = 0, recoveryTick = 0;
+    Id entrySeat = 0, entryCar = 0, entryTick = 0, recoveryTick = 0;
     size_t sceneryCursor = 0;
+    std::map<PropKey, Id> propVersions;
     std::map<Id, Id> lastStrike;
 };
 class Server {
@@ -24,10 +26,13 @@ class Server {
     struct SceneryLog {
         std::set<PropKey> broken;
         std::vector<PropKey> order;
+        std::map<PropKey, LooseProp> bodies;
     };
     std::map<Id, SceneryLog> props;
     void entry(Connection &, Packet &);
+    Id propOwner(Id, const Pose &) const;
     void breakProp(Connection &, Packet &);
+    void blast(Id world, Id source, const Pose &center);
     void playback(Connection &, Effect);
     std::set<Id> worlds{0};
     std::set<Id> dead;
