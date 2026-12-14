@@ -108,13 +108,10 @@ namespace Core {
 	}
 
 	static void __fastcall PlayerDriverBehaviour_Step_Hook(CPlayerDriverBehaviour* me) {
-		if (Multiplayer::IsPassenger()) {
-			me->AquaticCollisionCheck();
-			return;
-		}
+		const bool passenger = Multiplayer::IsPassenger();
 		if (IsGamePaused() || !PlayerSpawned || Multiplayer::InputBlocked()) {
 			CVehicle* veh = me->GetCharacter()->GetVehicle();
-			if (veh != nullptr) {
+			if (veh != nullptr && !passenger) {
 				CHandling* handling = nullptr;
 				veh->GetHandling(&handling);
 				float manip[] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
@@ -123,7 +120,11 @@ namespace Core {
 			me->AquaticCollisionCheck();
 			return;
 		}
+		// Keep character, aiming and inventory updates running. Filter only
+		// manipulation packets originating in this player's input step.
+		Multiplayer::PassengerInput(passenger);
 		playerDriverBehaviourStepHook.thiscall(me);
+		Multiplayer::PassengerInput(false);
 	}
 
 	static bool __fastcall IsCheatActive_Hook(void* me, void* _, int cheatId) {

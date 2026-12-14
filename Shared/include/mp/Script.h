@@ -57,6 +57,8 @@ class Script {
         lua_pop(L, 1);
         luaL_requiref(L, "string", luaopen_string, 1);
         lua_pop(L, 1);
+        luaL_requiref(L, "utf8", luaopen_utf8, 1);
+        lua_pop(L, 1);
         luaL_requiref(L, "table", luaopen_table, 1);
         lua_pop(L, 1);
         for (auto k : {"dofile", "loadfile", "load", "collectgarbage", "pcall", "xpcall", "setmetatable",

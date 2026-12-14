@@ -22,7 +22,7 @@ class Server {
     std::map<std::string, std::string> downloads;
     Scripts scripts;
     Scene entities;
-    std::map<Id, Id> boarding, lastCollision;
+    std::map<Id, Id> boarding, lastCollision, lastCrash;
     struct SceneryLog {
         std::set<PropKey> broken;
         std::vector<PropKey> order;

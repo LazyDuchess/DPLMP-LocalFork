@@ -3,14 +3,14 @@
 static InlineHook smashStatic, resolveSmash, freePiece;
 struct Breakables {
     std::set<PropKey> broken, changed;
-    std::map<PropKey, Pose> pending;
+    std::map<PropKey, LooseProp> pending;
     struct ReplicaBody {
         LooseProp state;
         Motion cursor;
         Pose sent;
         void *piece = nullptr;
         DWORD retry = 0;
-        bool active = false, correct = false;
+        bool active = false, correct = false, sampled = false;
     };
     std::map<PropKey, ReplicaBody> moving;
     Id lastTick = 0;
@@ -85,12 +85,30 @@ struct Breakables {
     }
     void capture(void *data) {
         auto piece = field<void *>(data, 0x40);
-        if (!physics(piece))
+        auto body = physics(piece);
+        if (!body)
             return;
-        auto &b = moving[current];
+        // Both resolve paths pass the actual instance pointer at +0x44.
+        // A linked secondary panel has a different index from the original.
+        auto key = current;
+        auto r = region(key.first);
+        auto cfg = r ? field<void *>(r, 4) : nullptr;
+        if (!cfg)
+            return;
+        auto base = field<uintptr_t>(cfg, 0);
+        auto offset = field<uintptr_t>(data, 0x44) - base;
+        if (!base || offset % 16 || offset / 16 >= field<uint16_t>(cfg, 0x12) || offset / 16 >= 4096)
+            return;
+        key.second = Id(offset / 16);
+        auto &b = moving[key];
         b.piece = piece;
-        if (!b.active)
+        b.retry = 0;
+        if (!b.active) {
             b.state.force = field<float>(data, 0x20);
+            b.state.pose = sample(body);
+            b.sampled = b.state.pose.valid();
+        } else
+            b.correct = true;
     }
     PropKey current{};
     void restore(PropKey key, ReplicaBody &b, void *r) {
@@ -117,6 +135,23 @@ struct Breakables {
         b.correct = true;
         b.retry = GetTickCount() + 1500;
     }
+    void burst(PropKey key, const LooseProp &impact) {
+        if (changed.count(key) || restoring || smashStatic.m_Result != InjectionResult::Success)
+            return;
+        auto r = region(key.first);
+        auto cfg = r ? field<void *>(r, 4) : nullptr;
+        if (!cfg || !field<void *>(cfg, 0) || key.second >= field<uint16_t>(cfg, 0x12))
+            return;
+        auto instance = field<char *>(cfg, 0) + 16 * key.second;
+        alignas(16) Matrix m;
+        reinterpret_cast<Matrix *(__thiscall *)(void *, Matrix *)>(0x47af79)(instance, &m);
+        Pose origin{m.pos.X, m.pos.Y, m.pos.Z};
+        if (origin.distance2(impact.pose) > 4)
+            return;
+        ReplicaBody b;
+        b.state = impact;
+        restore(key, b, r);
+    }
     void simulate(Session &s, float dt) {
         bool tick = lastTick != s.tick;
         lastTick = s.tick;
@@ -136,8 +171,10 @@ struct Breakables {
                 }
             }
             auto body = physics(b.piece);
-            if (!body)
+            if (!body) {
+                b.piece = nullptr;
                 continue;
+            }
             if (state.owner != s.self || b.correct) {
                 if (tick)
                     b.cursor.enqueue(state.pose);
@@ -228,17 +265,27 @@ struct Breakables {
             auto it = pending.begin();
             auto found = moving.find(it->first);
             LooseProp *state = nullptr;
-            if (found != moving.end())
-                if (auto body = physics(found->second.piece)) {
-                    state = &found->second.state;
-                    state->pose = sample(body);
+            if (found != moving.end()) {
+                auto &b = found->second;
+                if (b.sampled)
+                    state = &b.state;
+                if (auto body = physics(b.piece)) {
+                    auto latest = sample(body);
+                    if (latest.valid() && latest.distance2(it->second.pose) <= 400) {
+                        state = &b.state;
+                        state->pose = latest;
+                    }
                 }
-            s.breakProp(it->first, it->second, state, explosive.erase(it->first) != 0);
+            }
+            auto &impact = it->second;
+            s.breakProp(it->first, impact.pose, state ? state : &impact, explosive.erase(it->first) != 0,
+                        !state);
             pending.erase(it);
         }
     }
     void smash(void *mgr, void *data) {
         auto r = field<void *>(data, 0x3c);
+        auto parent = current;
         current = {field<Id>(r, 0), field<Id>(data, 0x40)};
         Id before[128];
         std::memcpy(before, static_cast<char *>(r) + 0x14, sizeof(before));
@@ -246,6 +293,7 @@ struct Breakables {
         inSmash = true;
         smashStatic.thiscall(mgr, data);
         inSmash = outer;
+        current = parent;
         // One impact can disable multiple linked sections of a fence.
         auto config = field<void *>(r, 4);
         if (!config)
@@ -266,7 +314,14 @@ struct Breakables {
                 alignas(16) Matrix mat;
                 reinterpret_cast<Matrix *(__thiscall *)(void *, Matrix *)>(0x47af79)(instances + 16 * index,
                                                                                      &mat);
-                pending[key] = {mat.pos.X, mat.pos.Y, mat.pos.Z};
+                auto &impact = pending[key];
+                impact.pose = {mat.pos.X, mat.pos.Y, mat.pos.Z};
+                auto v = field<Vector4>(data, 0);
+                auto speed = [](float f) { return std::isfinite(f) ? std::clamp(f, -100.f, 100.f) : 0.f; };
+                impact.pose.vx = speed(v.X);
+                impact.pose.vy = speed(v.Y);
+                impact.pose.vz = speed(v.Z);
+                impact.force = field<float>(data, 0x20);
             }
         }
     }

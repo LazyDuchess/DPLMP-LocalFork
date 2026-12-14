@@ -6,6 +6,7 @@ void Option(const std::string &);
 int StartupLevel();
 bool InputBlocked();
 bool IsPassenger();
+void PassengerInput(bool active);
 void InstallHooks();
 void Start();
 void CaptureViewport(void *);

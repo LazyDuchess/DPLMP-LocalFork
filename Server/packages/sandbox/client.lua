@@ -110,7 +110,7 @@ local function updateChat()
             if #draft+#input<=144 then draft=draft..input end
         end
         return true
-    elseif keyPressed(84) and not menuCancelled() and not inputBlocked() then
+    elseif keyPressed(89) and not menuCancelled() and not inputBlocked() then
         blocker=pushInputBlocker()
         editing=true
         textInput() -- discard the opening key
@@ -118,10 +118,63 @@ local function updateChat()
     end
 end
 
+local rosterPage=0
+local function roster(w,h,size)
+    local names,ids=players(),{}
+    for id in pairs(names) do ids[#ids+1]=id end
+    table.sort(ids)
+    local row=size+10
+    local perPage=math.max(1, math.floor(h*.75/row)-3)
+    local pages=math.max(1,math.ceil(#ids/perPage))
+    if keyPressed(39) then rosterPage=rosterPage+1 end
+    if keyPressed(37) then rosterPage=rosterPage-1 end
+    rosterPage=rosterPage%pages
+    local first=1+rosterPage*perPage
+    local n=math.min(perPage,#ids-first+1)
+    local width=math.min(w*.93,size*31)
+    local x,y=(w-width)/2,math.floor(h*.13)
+    drawRect(x,y,width,row*(n+3),12,18,26,232)
+    drawRect(x,y,width,3,255,190,64,255)
+    drawText("PLAYERS",x+14,y+7,size+2,255,202,91)
+    drawText(#ids.." ONLINE",x+width-size*6,y+9,size-2,207,224,237)
+    y=y+row
+    drawRect(x,y,width,row,38,53,67,240)
+    drawText("ID",x+14,y+5,size-2,168,188,208)
+    drawText("NAME",x+width*.18,y+5,size-2,168,188,208)
+    drawText("HEALTH",x+width*.78,y+5,size-2,168,188,208)
+    for i=first,first+n-1 do
+        local id=ids[i]
+        local me=id==playerId()
+        y=y+row
+        if me then
+            drawRect(x,y,width,row,98,74,33,210)
+            drawRect(x,y,3,row,255,190,64)
+        elseif i%2==0 then drawRect(x,y,width,row,62,81,99,66) end
+        drawText(tostring(id),x+14,y+4,size,177,196,213)
+        local name=names[id]
+        local limit=math.floor(width*.57/size)
+        if utf8 and utf8.len(name) and utf8.len(name)>limit then
+            name=name:sub(1,utf8.offset(name,limit)-1).."…"
+        end
+        drawText(name,x+width*.18,y+4,size,255,me and 202 or 248,me and 91 or 245)
+        local hp=math.max(0,math.min(1,entityHealth(id) or 0))
+        local bx,by,bw=x+width*.78,y+row*.42,width*.17
+        drawRect(bx,by,bw,5,60,74,86)
+        drawRect(bx,by,bw*hp,5,hp<.3 and 252 or 85,hp<.3 and 94 or 213,136)
+    end
+    local footer="INSTANCE "..instance()
+    if pages>1 then footer=footer.."     <   "..(rosterPage+1).." / "..pages.."   >" end
+    drawText(footer,x+14,y+row+6,size-3,168,188,208)
+end
+
 function onRender(dt)
     local w,h = screenSize()
     if not w then return end
     local scale = math.max(14,math.min(24,math.floor(h/48)))
+    if not editing and not inputBlocked() and keyDown(160) then
+        roster(w,h,scale)
+        return
+    end
     local y = h*.26
     for i=#lines,1,-1 do
         local line=lines[i]
@@ -141,8 +194,7 @@ function onRender(dt)
             if a then
                 local d=math.sqrt((x-a)^2+(y-b)^2+(z-c)^2)
                 if d<45 then
-                    local u,v=worldToScreen(a,b+2.1,c)
-                    if u then drawText(name,u,v-scale,scale,255,255,255,math.min(255,(45-d)*25//1),true) end
+                    drawEntityText(name,id,2.1,scale,255,255,255,math.min(255,(45-d)*25//1))
                 end
             end
         end

@@ -91,6 +91,7 @@ struct Game {
     virtual ~Game() = default;
     virtual bool displayedPosition(Id, Pose &) { return false; }
     virtual void propMotion(PropKey, const LooseProp &) {}
+    virtual void debris(PropKey, const LooseProp &) {}
     virtual void scenery(PropKey, bool) {}
     virtual void driveSeat(Id, Id, Id) {}
     virtual void playback(Id, const Effect &) {}
@@ -123,7 +124,8 @@ class Session {
     std::vector<std::pair<Id, Script *>> blockers;
     Id nextBlocker = 1;
     bool requestEntry(Id car, Id seat, Id door, Id options);
-    void breakProp(PropKey key, const Pose &pos, const LooseProp *body = nullptr, bool explosive = false);
+    void breakProp(PropKey key, const Pose &pos, const LooseProp *body = nullptr, bool explosive = false,
+                   bool transient = false);
     void moveProp(PropKey key, Id generation, const Pose &pose);
     Id tickRate() const { return rate; }
     void emit(const Effect &e);

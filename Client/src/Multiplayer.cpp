@@ -147,7 +147,22 @@ static void *body(CHandling *h) {
 // this would interpolate a second time and include local collision drift.
 // Keep the exact network matrix for camera, rider and body queries alike.
 static std::map<void *, Matrix> renderMatrices;
-static InlineHook carMatrix, bikeMatrix, fragmentMatrix;
+static InlineHook carMatrix, bikeMatrix, carPose, bikePose, fragmentMatrix;
+static InlineHook carInput, bikeInput;
+static bool canRide(CVehicle *v) {
+    auto h = handling(v);
+    return h &&
+           (field<uintptr_t>(h, 0) == 0x652780 ? bikeInput : carInput).m_Result == InjectionResult::Success;
+}
+// The follow camera also calls the non-interpolating accessor, which
+// otherwise includes physics drift since the last network placement.
+template <bool bike> static Matrix *__fastcall vehiclePose(CHandling *h, void *, Matrix *out) {
+    auto i = renderMatrices.find(h);
+    if (i == renderMatrices.end())
+        return (bike ? bikePose : carPose).thiscall<Matrix *>(h, out);
+    *out = i->second;
+    return out;
+}
 template <bool bike> static Matrix *__fastcall vehicleMatrix(CHandling *h, void *, Matrix *out, float alpha) {
     auto i = renderMatrices.find(h);
     if (i != renderMatrices.end()) {
@@ -208,6 +223,7 @@ static bool readCar(CVehicle *car, Pose &p) {
 static std::unique_ptr<Session> session;
 static void *mainViewport = nullptr;
 static InlineHook createGrenade, createRocket, stepGrenade, stepRocket;
+static InlineHook crashCamera;
 static InlineHook cameraUpdate, viewportDestroy, validWeapon, visualShot;
 static void __fastcall setCamera(void *viewport, void *, void *view, void *secondary) {
     cameraUpdate.thiscall(viewport, view, secondary);
@@ -220,7 +236,7 @@ static void __fastcall releaseViewport(void *viewport, void *) {
     viewportDestroy.thiscall(viewport);
 }
 void CaptureViewport(void *viewport) {
-    if (viewport && field<uintptr_t>(viewport, 0) == 0x655910 &&
+    if (viewport && field<uintptr_t>(viewport, 0) == 0x655910 && !field<int>(viewport, 0xc) &&
         viewportDestroy.m_Result == InjectionResult::Success)
         mainViewport = viewport;
 }
@@ -302,6 +318,21 @@ class Adapter final : public Game {
         auto ch = it->second.character;
         Vector4 pos(ev.x, ev.y, ev.z, 1), dir(ev.dx, ev.dy, ev.dz, 0);
         auto mgr = *reinterpret_cast<void **>(0x70c6c8);
+        if (ev.type == Crash) {
+            auto car = objects.find(ev.object);
+            auto camera = GameCamera::GetInstance();
+            if (!camera || !player || car == objects.end() || !car->second.car() ||
+                crashCamera.m_Result != InjectionResult::Success)
+                return;
+            if (player->GetVehicle() == car->second.car() && passenger())
+                crashCamera.thiscall(camera, bool(ev.serial & 1), ev.dx, ev.dy, bool(ev.serial & 2));
+            else if (ev.dx >= .30f) {
+                // The positional effect attenuates with distance for bystanders.
+                reinterpret_cast<void(__thiscall *)(GameCamera *, Vector4 *, float, float, bool)>(0x55a935)(
+                    camera, &pos, ev.dx * .3f, ev.dy, false);
+            }
+            return;
+        }
         if (ev.type == RunOver) {
             auto car = objects.find(ev.object);
             if (!ch || car == objects.end() || !car->second.car() || ch->GetVehicle())
@@ -426,12 +457,6 @@ class Adapter final : public Game {
                 return false;
             r.eviction = mine;
             if (cmd.action == Enter || cmd.action == Hijack) {
-                // Passenger approach is replicated as ordinary movement. The
-                // seat snapshot below commits it, without a second enter task.
-                if (cmd.action == Enter && cmd.door && !cmd.options) {
-                    r.grace = 0;
-                    return false;
-                }
                 if (handling(car) && hasSeat(car, cmd.door) && !ch->GetVehicle() &&
                     ch->GetEnteringVehicle() != car)
                     ch->EnterVehicle(car, cmd.door, (cmd.options & 1) || cmd.action == Hijack,
@@ -445,6 +470,8 @@ class Adapter final : public Game {
                 r.grace = cmd.action == Bail ? 1.4f : 2.f;
             }
         }
+        if (cmd.action == Enter && p.car && ch->GetVehicle() && !ch->GetEnteringVehicle())
+            r.grace = 0;
         return r.grace > 0;
     }
     void impact(Replica &r, CCharacter *ch, const Entity &e) {
@@ -612,8 +639,8 @@ class Adapter final : public Game {
         DWORD pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &pid);
         cancelled = !ch || pid != GetCurrentProcessId() || Core::IsGamePaused() || ch->GetHealth() <= 0;
-        for (int key :
-             {8, 13, 27, 37, 38, 39, 40, 84, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123}) {
+        for (int key : {8,   13,  27,  37,  38,  39,  40,  84,  89,  160, 112,
+                        113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123}) {
             if (pid == GetCurrentProcessId() && (GetAsyncKeyState(key) & 0x8000)) {
                 if (held.insert(key).second)
                     pressed.insert(key);
@@ -802,8 +829,14 @@ class Adapter final : public Game {
         std::string_view op(key);
         if (op == "textInput")
             return textInput(L);
-        if (op == "drawText")
-            return draw(L);
+        if (op == "drawText" || op == "drawEntityText")
+            return draw(L, op == "drawEntityText");
+        if (op == "drawRect")
+            return rect(L);
+        if (op == "keyDown") {
+            lua_pushboolean(L, held.count(int(luaL_checkinteger(L, 1))));
+            return 1;
+        }
         if (op == "worldToScreen")
             return project(L);
         if (op == "screenSize") {
@@ -863,7 +896,9 @@ class Adapter final : public Game {
 };
 static Adapter game;
 bool InputBlocked() { return game.blocked(); }
-bool IsPassenger() { return game.approaching || game.passenger(); }
+bool IsPassenger() { return game.rideCar || game.passenger(); }
+static thread_local bool passengerInput = false;
+void PassengerInput(bool active) { passengerInput = active; }
 static InlineHook setFov;
 static void __fastcall viewportFov(void *viewport, void *, float radians) {
     if (radians > .3f && radians < 2.9f) {
@@ -897,9 +932,10 @@ static void __fastcall visualUpdate(void *mgr, void *, Vector4 start, Vector4 di
     visualShot.thiscall(mgr, start, dir, model, who);
 }
 static void __fastcall resolveImpact(void *mgr, void *, void *data, void *cfg) {
-    bool primary = CALL_SITE == 0x533a89;
+    auto site = CALL_SITE;
     resolveSmash.thiscall(mgr, data, cfg);
-    if (primary && session && session->self && freePiece.m_Result == InjectionResult::Success)
+    if ((site == 0x533a89 || site == 0x533cc4) && session && session->self &&
+        (game.props.inSmash || game.props.restoring) && freePiece.m_Result == InjectionResult::Success)
         game.props.capture(data);
 }
 static void __fastcall releasePiece(void *piece, void *) {
@@ -914,7 +950,7 @@ static void __fastcall staticImpact(void *mgr, void *, void *data) {
     else
         smashStatic.thiscall(mgr, data);
 }
-static InlineHook carInput, bikeInput, characterStep, fireWeapon, addTargets;
+static InlineHook characterStep, fireWeapon, addTargets;
 static InlineHook attackMode, receiveMode, enterVehicle, exitVehicle;
 static void __fastcall chooseAttack(void *state, void *) {
     auto victim = *reinterpret_cast<CCharacter **>(0x70702c);
@@ -1059,11 +1095,28 @@ static void __fastcall damageUpdate(CCharacter *ch, void *, float amount, Vector
         return;
     takeDamage.thiscall(ch, amount, origin, model, flag, attacker);
 }
+static void __fastcall crashUpdate(GameCamera *camera, void *, bool flash, float strength, float duration,
+                                   bool sound) {
+    if (CALL_SITE == 0x46fd06 && session && session->scene.count(session->self)) {
+        const auto &p = session->scene.at(session->self).pose;
+        auto car = session->scene.find(p.car);
+        if (car != session->scene.end() && p.seat && game.passenger())
+            return;
+        if (car != session->scene.end() && !p.seat && car->second.owner == session->self)
+            game.record(
+                {Crash, p.car, p.x, p.y, p.z, strength, duration, 0, 0, Id(flash) | (Id(sound) << 1)});
+    }
+    crashCamera.thiscall(camera, flash, strength, duration, sound);
+}
 static void __fastcall carControls(CHandling *h, void *, Drive *d) {
+    if (passengerInput)
+        return;
     game.controls(h, *d);
     carInput.thiscall(h, d);
 }
 static void __fastcall bikeControls(CHandling *h, void *, Drive *d) {
+    if (passengerInput)
+        return;
     game.controls(h, *d);
     bikeInput.thiscall(h, d);
 }
@@ -1087,6 +1140,23 @@ static void __fastcall mapUpdate(void *manager, void *, void *map) {
         game.mapItems(map);
 }
 void InstallHooks() {
+    // EndScene sees both the final camera and the pose for this frame.
+    Overlay::projectEntity = [](const Overlay::Label &l, float &x, float &y) {
+        Pose p;
+        if (!mainViewport || !game.displayedPosition(l.entity, p))
+            return false;
+        alignas(16) Vector4 out;
+        reinterpret_cast<Vector4 *(__thiscall *)(void *, Vector4 *, Vector4)>(0x5f0699)(
+            mainViewport, &out, Vector4(p.x, p.y + l.elevation, p.z, 1));
+        if (!(out.W > .1f && out.X >= 0 && out.X <= 1 && out.Y >= 0 && out.Y <= 1))
+            return false;
+        x += out.X * Overlay::width;
+        y += out.Y * Overlay::height;
+        return true;
+    };
+    crashCamera = InlineHook::Create(0x55c92e, crashUpdate);
+    carPose = InlineHook::Create(0x58bd65, vehiclePose<false>);
+    bikePose = InlineHook::Create(0x581700, vehiclePose<true>);
     carMatrix = InlineHook::Create(0x58bd75, vehicleMatrix<false>);
     bikeMatrix = InlineHook::Create(0x581710, vehicleMatrix<true>);
     fragmentMatrix = InlineHook::Create(0x535c34, pieceMatrix);

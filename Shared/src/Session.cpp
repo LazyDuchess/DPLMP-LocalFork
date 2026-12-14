@@ -149,6 +149,9 @@ void Session::receive(Packet &p) {
                   "setMarkerShape",
                   "menuCancelled",
                   "drawText",
+                  "drawRect",
+                  "drawEntityText",
+                  "keyDown",
                   "screenSize",
                   "worldToScreen",
                   "entityPosition",
@@ -219,7 +222,16 @@ void Session::receive(Packet &p) {
     } else if (type == Scenery) {
         PropKey key{p.get(), p.get()};
         p.require(key.second < 4096);
-        game.scenery(key, p.get() != 0);
+        auto action = p.get();
+        p.require(action <= 2);
+        if (action == 2) {
+            LooseProp burst;
+            burst.force = float(p.get()) / 100.f;
+            p.require(burst.force <= 100000);
+            burst.pose = p.rigid();
+            game.debris(key, burst);
+        }
+        game.scenery(key, action != 0);
     } else if (type == PropMotion) {
         PropKey key{p.get(), p.get()};
         LooseProp state;
@@ -257,11 +269,11 @@ bool Session::requestEntry(Id car, Id seat, Id door, Id options) {
     Packet(Entry).put(world).put(car).put(seat).put(door).put(options).send(server);
     return true;
 }
-void Session::breakProp(PropKey key, const Pose &pos, const LooseProp *body, bool explosive) {
+void Session::breakProp(PropKey key, const Pose &pos, const LooseProp *body, bool explosive, bool transient) {
     if (!self || !server || key.second >= 4096 || !pos.valid())
         return;
     Packet p(Scenery);
-    p.put(world).put(key.first).put(key.second).point(pos).put(explosive);
+    p.put(world).put(key.first).put(key.second).point(pos).put(Id(explosive) | (Id(transient) << 1));
     if (body && body->pose.valid() && std::isfinite(body->force))
         p.put(Id(std::clamp(body->force * 100.f, 1.f, 10000000.f))).rigid(body->pose);
     else

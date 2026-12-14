@@ -53,6 +53,12 @@ function onExplosionHit(id, source, distance)
     if id==source then damage(id,amount) else damage(id,amount,source) end
 end
 
+-- The native crash camera reports 0.01 for a scrape and 0.30–0.50
+-- for heavy impacts. The driver already takes local collision damage.
+function onPassengerCrash(id, car, intensity, duration)
+    if intensity>=0.30 then damage(id, math.min(.5, .05+(intensity-.30)*2)) end
+end
+
 function onVehicleHit(id, car, speed)
     if not deaths[id] then damage(id, math.min(1, speed/32), car) end
 end

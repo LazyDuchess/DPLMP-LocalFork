@@ -11,7 +11,13 @@ struct Mock : Game {
         ++count;
     }
     std::string note, typed;
-    bool sawChat = false;
+    bool sawChat = false, sawRoster = false;
+    int boxes = 0;
+    int bursts = 0;
+    void debris(PropKey key, const LooseProp &impact) override {
+        if (key == PropKey{5, 34} && impact.force == 40 && impact.pose.vx == 5)
+            ++bursts;
+    }
     Id entry = 0;
     std::map<PropKey, bool> props;
     std::map<PropKey, LooseProp> loose;
@@ -37,6 +43,10 @@ struct Mock : Game {
             lua_pushinteger(L, 720);
             return 2;
         }
+        if (!strcmp(op, "drawRect"))
+            ++boxes;
+        if (!strcmp(op, "drawText") && std::string(luaL_checkstring(L, 1)) == "PLAYERS")
+            sawRoster = true;
         if (!strcmp(op, "drawText") && std::string(luaL_checkstring(L, 1)) == "Alice: hello")
             sawChat = true;
         if (!strcmp(op, "textInput")) {
@@ -76,7 +86,7 @@ struct Mock : Game {
             const char *msg = luaL_checklstring(L, 1, &n);
             note.assign(msg, n);
         }
-        if (!strcmp(op, "keyPressed")) {
+        if (!strcmp(op, "keyPressed") || !strcmp(op, "keyDown")) {
             lua_pushboolean(L, key == lua_tointeger(L, 1));
             return 1;
         }
@@ -193,7 +203,10 @@ int main(int argc, char **argv) {
         };
         wait("named player arrows",
              [&] { return x.markers[alice] == "arrow:Alice" && x.markers[bob] == "arrow:Bob"; });
-        press(84);
+        press(160);
+        if (!x.sawRoster || x.boxes < 6 || !a->blockers.empty())
+            throw std::runtime_error("roster");
+        press(89);
         if (a->blockers.size() != 1)
             throw std::runtime_error("chat input blocker");
         x.typed = "hello";
@@ -202,6 +215,13 @@ int main(int argc, char **argv) {
         wait("sandbox chat and input release", [&] { return a->blockers.empty() && x.sawChat && y.sawChat; });
         a->breakProp({5, 32}, {0, 0, 0});
         wait("nearby prop replicated", [&] { return x.props[{5, 32}] && y.props[{5, 32}]; });
+        LooseProp burst;
+        burst.force = 40;
+        burst.pose.vx = 5;
+        a->breakProp({5, 34}, {}, &burst, false, true);
+        a->breakProp({5, 34}, {}, &burst, false, true);
+        wait("shattered debris once and permanent scenery mask",
+             [&] { return y.bursts == 1 && y.props[{5, 34}] && !y.loose.count({5, 34}); });
         b.breakProp({5, 33}, {900, 0, 0});
         wait("distant prop rejected", [&] { return y.props.count({5, 33}) && !y.props.at({5, 33}); });
         press(118);
@@ -259,6 +279,33 @@ int main(int argc, char **argv) {
         x.changes[alice] = seat;
         wait("driver priority",
              [&] { return a->scene.at(car).owner == alice && a->scene.at(alice).pose.car == car; });
+        b.send("sandbox", "equip", era == Then ? "0" : "7");
+        wait("passenger equipment", [&] { return a->scene.at(bob).weapon != 0; });
+        auto rider = b.scene.at(bob).pose;
+        rider.held = era == Then ? 1 : 8;
+        rider.actions = Aim;
+        rider.aimY = 3;
+        rider.shots = 1;
+        y.changes[bob] = rider;
+        wait("passenger aims and fires without taking control", [&] {
+            auto &p = a->scene.at(bob).pose;
+            return p.shots == 1 && p.aimY == 3 && p.seat == 1 && a->scene.at(car).owner == alice;
+        });
+        y.changes.clear();
+        Effect crash{Crash, car, 0, 0, 0, .4f, 2.f, 0, 0, 3};
+        b.emit(crash);
+        b.send("probe", "echo", "crash barrier");
+        wait("passenger cannot report a crash", [&] { return y.note == "crash barrier" && !x.count; });
+        b.emit({Round, rider.held - 1, rider.x, rider.y, rider.z, 0, 0, 1});
+        wait("drive-by round replay", [&] { return x.sender == bob && x.lastFx.type == Round; });
+        a->emit(crash);
+        a->emit(crash);
+        wait("single crash effect and passenger damage", [&] {
+            auto &p = b.scene.at(bob).pose;
+            return y.count == 1 && y.lastFx.type == Crash && p.health == .75f && p.seat == 1 &&
+                   a->scene.at(bob).pose.health == p.health;
+        });
+        y.count = 0;
         LooseProp falling;
         falling.force = 50;
         falling.pose.vy = 6;
@@ -406,6 +453,7 @@ int main(int argc, char **argv) {
         wait("reject wrong era", [&] { return a->tick >= barrier && a->scene.at(alice).weapon == item; });
         a->send("probe", "origin", "");
         b.send("probe", "origin", "");
+        b.send("probe", "resetHealth", "");
         wait("same arena", [&] { return b.scene.at(alice).pose.x == 0 && a->scene.at(bob).pose.x == 0; });
         a->send("probe", "strip", "");
         wait("strip from another package",

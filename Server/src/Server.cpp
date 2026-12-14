@@ -93,7 +93,7 @@ void Server::load(const fs::path &config) {
 // The launcher needs the level before DPL initializes. No player slot or Lua
 // join event is allocated for this unconnected query on the game port.
 template <Id Era> static int ENET_CALLBACK queryEra(ENetHost *host, void *) {
-    constexpr char query[] = "DPLMP/6 ERA?";
+    constexpr char query[] = "DPLMP/7 ERA?";
     if (host->receivedDataLength != sizeof(query) - 1 ||
         std::memcmp(host->receivedData, query, sizeof(query) - 1) != 0)
         return 0;
@@ -120,6 +120,7 @@ void Server::remove(Id id) {
     entities.erase(id);
     boarding.erase(id);
     lastCollision.erase(id);
+    lastCrash.erase(id);
     for (auto &[peer, c] : clients)
         c.lastStrike.erase(id);
     for (auto &[key, e] : entities) {
@@ -633,18 +634,34 @@ void Server::breakProp(Connection &c, Packet &packet) {
     auto world = packet.get();
     PropKey key{packet.get(), packet.get()};
     auto pos = packet.point();
-    bool explosive = packet.get() != 0;
+    Id flags = packet.get();
+    bool explosive = flags & 1, transient = flags & 2;
     Id force = packet.get();
     if (world != c.world || key.second >= 4096 || force > 10000000)
         return;
     auto &log = props[world];
     bool accepted = log.broken.count(key);
     if (!accepted && log.broken.size() < 32768 && propOwner(world, pos) == c.id) {
-        if (force && log.bodies.size() < 1024) {
+        if (force) {
             auto pose = packet.rigid();
             if (pose.distance2(pos) > 400)
                 return;
-            log.bodies[key] = {pose, float(force) / 100.f, c.id};
+            if (!transient && log.bodies.size() < 1024)
+                log.bodies[key] = {pose, float(force) / 100.f, c.id};
+            else {
+                // A shattered object has no single persistent body. Replay
+                // its impact once on nearby clients, never on late joins.
+                for (auto &[peer, other] : clients)
+                    if (other.id && other.id != c.id && other.world == world &&
+                        entities.at(other.id).pose.distance2(pos) < 10000)
+                        Packet(Scenery)
+                            .put(key.first)
+                            .put(key.second)
+                            .put(2)
+                            .put(force)
+                            .rigid(pose)
+                            .send(peer);
+            }
         }
         log.broken.insert(key);
         log.order.push_back(key);
@@ -716,6 +733,35 @@ void Server::playback(Connection &c, Effect fx) {
     }
     if (!actor.owner || (!actor.pose.health && fx.type != Blast))
         return;
+    if (fx.type == Crash) {
+        auto vehicle = entities.find(fx.object);
+        if (vehicle == entities.end() || vehicle->second.kind != Vehicle || vehicle->second.owner != c.id ||
+            vehicle->second.world != c.world || actor.pose.car != fx.object || actor.pose.seat ||
+            fx.dx <= 0 || fx.dx > .51f || fx.dy < 0 || fx.dy > 4.01f || fx.serial > 3 ||
+            (lastCrash.count(fx.object) && tick - lastCrash.at(fx.object) < std::max(1u, rate / 4)))
+            return;
+        lastCrash[fx.object] = tick;
+        // Use the authoritative car position and occupancy, never a client-supplied victim.
+        auto &car = vehicle->second.pose;
+        fx.x = car.x;
+        fx.y = car.y;
+        fx.z = car.z;
+        std::vector<Id> riders;
+        for (auto &[peer, other] : clients) {
+            if (!other.id || other.world != c.world || other.id == c.id)
+                continue;
+            auto &occupant = entities.at(other.id).pose;
+            if (occupant.car == fx.object && occupant.seat && occupant.health)
+                riders.push_back(other.id);
+            if (occupant.car == fx.object || occupant.distance2(car) < 2500)
+                Packet(Playback).put(c.id).effect(fx).send(peer);
+        }
+        for (auto rider : riders)
+            if (entities.count(rider) && entities.count(fx.object) &&
+                entities.at(rider).pose.car == fx.object)
+                fire("onPassengerCrash", rider, fx.object, double(fx.dx), double(fx.dy));
+        return;
+    }
     if (fx.type == RunOver) {
         // Only the victim's transition into HitByCarMode is conclusive.
         auto car = entities.find(fx.object);

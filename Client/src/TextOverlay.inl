@@ -93,6 +93,12 @@ void render(IDirect3DDevice9 *d) {
     d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
     d->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
     d->SetRenderState(D3DRS_COLORWRITEENABLE, 15);
+    // Preserve subpixel motion of projected labels regardless of the
+    // sampler last used by the game.
+    d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
     d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
     d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
     for (auto k : {D3DTSS_COLORARG1, D3DTSS_ALPHAARG1})
@@ -102,7 +108,28 @@ void render(IDirect3DDevice9 *d) {
     d->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
     d->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
     d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    struct Vertex {
+        float x, y, z, w;
+        DWORD color;
+        float u, v;
+    };
     for (auto &l : labels) {
+        if (l.width > 0) {
+            float x = l.x - .5f, y = l.y - .5f, r = x + l.width, b = y + l.height;
+            DWORD c = l.color;
+            Vertex v[] = {
+                {x, y, 0, 1, c, 0, 0}, {r, y, 0, 1, c, 1, 0}, {x, b, 0, 1, c, 0, 1}, {r, b, 0, 1, c, 1, 1}};
+            d->SetTexture(0, nullptr);
+            for (auto k : {D3DTSS_COLOROP, D3DTSS_ALPHAOP})
+                d->SetTextureStageState(0, k, D3DTOP_SELECTARG2);
+            d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(Vertex));
+            for (auto k : {D3DTSS_COLOROP, D3DTSS_ALPHAOP})
+                d->SetTextureStageState(0, k, D3DTOP_MODULATE);
+            continue;
+        }
+        float left = l.x, top = l.y;
+        if (l.entity && (!projectEntity || !projectEntity(l, left, top)))
+            continue;
         auto &tex = cache[{l.size, l.text}];
         if (!tex) {
             tex = std::make_unique<Texture>();
@@ -111,15 +138,9 @@ void render(IDirect3DDevice9 *d) {
         if (!tex->image)
             continue;
         d->SetTexture(0, tex->image);
-        struct Vertex {
-            float x, y, z, w;
-            DWORD color;
-            float u, v;
-        };
         for (int i = 1; i >= 0; --i) {
             DWORD c = i ? l.color & 0xff000000 : l.color;
-            float x = std::floor(l.x - (l.center ? tex->w * .5f : 0)) + i - .5f,
-                  y = std::floor(l.y) + i - .5f;
+            float x = (left - (l.center ? tex->w * .5f : 0)) + i - .5f, y = top + i - .5f;
             float r = x + tex->w, b = y + tex->h;
             Vertex v[] = {
                 {x, y, 0, 1, c, 0, 0}, {r, y, 0, 1, c, 1, 0}, {x, b, 0, 1, c, 0, 1}, {r, b, 0, 1, c, 1, 1}};

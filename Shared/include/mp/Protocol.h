@@ -11,7 +11,7 @@
 
 namespace mp {
 using Id = uint32_t;
-constexpr Id Protocol = 0x44504c06, ScriptLimit = 65536, PayloadLimit = 4096;
+constexpr Id Protocol = 0x44504c07, ScriptLimit = 65536, PayloadLimit = 4096;
 constexpr Id Then = 1978, Now = 2006;
 constexpr int levelForEra(Id era) { return era == Then ? 7 : 24; }
 enum Message : Id {
@@ -113,13 +113,13 @@ inline bool validModel(Id kind, Id model) {
     return kind == Vehicle ? model <= 97 && model != 55 : (kind == Npc || kind == Player) && model <= 205;
 }
 // One-shot actions are reliable, ordered and never interpolated or replayed on join.
-enum EffectType : Id { RunOver = 1, Round, Launch, Blast };
+enum EffectType : Id { RunOver = 1, Round, Launch, Blast, Crash };
 struct Effect {
     Id type = 0, object = 0;
     float x = 0, y = 0, z = 0, dx = 0, dy = 0, dz = 0;
     Id vehicle = 0, serial = 0;
     bool valid() const {
-        return type >= RunOver && type <= Blast && std::abs(x) < 20000 && std::abs(y) < 20000 &&
+        return type >= RunOver && type <= Crash && std::abs(x) < 20000 && std::abs(y) < 20000 &&
                std::abs(z) < 20000 && std::abs(dx) <= 1000 && std::abs(dy) <= 1000 && std::abs(dz) <= 1000;
     }
 };

@@ -11,13 +11,17 @@ bool displayedPosition(Id id, Pose &p) override {
     auto it = objects.find(id);
     if (it == objects.end() || !it->second.character)
         return false;
-    auto pos = it->second.character->GetMatrix()->pos;
+    auto ch = id == user ? player : it->second.actor.m_pPointer;
+    if (!ch)
+        return false;
+    auto pos = ch->GetMatrix()->pos;
     p.x = pos.X;
     p.y = pos.Y;
     p.z = pos.Z;
     return true;
 }
 void propMotion(PropKey key, const LooseProp &state) override { props.receive(key, state); }
+void debris(PropKey key, const LooseProp &burst) override { props.burst(key, burst); }
 void scenery(PropKey key, bool disabled) override { props.apply(key, disabled); }
 bool passenger() const {
     if (!session || !session->scene.count(user))
@@ -32,7 +36,7 @@ bool blocked() const { return session && !session->blockers.empty(); }
 bool defer(CCharacter *ch, CVehicle *car, int door, bool hijack, bool flag) {
     if (!session || approved || !user || !ch || ch != player || !car)
         return false;
-    if (approaching || blocked() || waitForRelease || passenger())
+    if (rideCar || approaching || blocked() || waitForRelease || passenger())
         return true;
     for (auto &[id, r] : objects)
         if (r.car() == car && !local.count(id)) {
@@ -59,13 +63,12 @@ void driveSeat(Id car, Id door, Id options) override {
         player->GetEnteringVehicle() || field<uint8_t>(player, 0x7b1))
         return;
     if (options == 4) {
-        if (!door || door > 3)
+        if (!door || door > 3 || occupiedSeat(car, door) || !canRide(v))
             return;
         rideCar = car;
         rideSeat = door;
         rideStart = GetTickCount();
         approaching = true;
-        captureRide(player, v, Enter, door, 0);
         return;
     }
     rideCar = 0;
@@ -76,10 +79,13 @@ void driveSeat(Id car, Id door, Id options) override {
 static bool hasSeat(CVehicle *v, Id door) {
     return reinterpret_cast<bool(__fastcall *)(Id, void *, CVehicle *)>(0x5225b1)(door, nullptr, v);
 }
-static Vector4 doorOffset(const Pose &p, Id door, const Vector4 &from) {
-    float side = (door & 1) ? .9f : -.9f, forward = door < 2 ? .45f : -.8f;
-    return {p.x + side * cosf(p.yaw) + forward * sinf(p.yaw) - from.X, p.y - from.Y,
-            p.z - side * sinf(p.yaw) + forward * cosf(p.yaw) - from.Z, 0};
+// GetSeatVehicleSpacePosition reads the model locators (including
+// asymmetric doors). Transform through the complete handling basis.
+static float seatDistance(CVehicle *v, const Matrix &m, Id door, const Vector4 &from) {
+    alignas(16) Vector4 seat;
+    reinterpret_cast<void(__fastcall *)(Id, Vector4 *, CVehicle *)>(0x5222f6)(door, &seat, v);
+    auto d = glm::vec3(toGLM(m) * glm::vec4(seat.X, seat.Y, seat.Z, 1) - toGLM(from));
+    return glm::dot(d, d);
 }
 bool occupiedSeat(Id car, Id door) const {
     for (auto &[key, e] : session->scene)
@@ -87,39 +93,25 @@ bool occupiedSeat(Id car, Id door) const {
             return true;
     return false;
 }
-// Retail animated entry runs the player driver/carjack state machine.
-// Approach on foot instead and commit the reserved seat exactly once.
+// Start only once, outside ENet dispatch. A held use key must not also
+// start the driver's normal entry/exit request on the same frame.
 void approachSeat() {
     auto it = objects.find(rideCar);
     auto car = it == objects.end() ? nullptr : it->second.car();
     if (!cancelled && !blocked() && player && !player->GetVehicle() && !player->GetEnteringVehicle() &&
         !field<uint8_t>(player, 0x7b1) && GetTickCount() - rideStart < 6500 && handling(car) &&
         it->second.displayed.health && !field<uint8_t>(car, 0x45c) && !occupiedSeat(rideCar, rideSeat)) {
-        auto d = doorOffset(it->second.displayed, rideSeat, player->GetMatrix()->pos);
-        float distance = sqrtf(d.X * d.X + d.Z * d.Z);
-        if (fabsf(d.Y) < 3 && distance < 7) {
-            // A bike or a car approached from the far side can block
-            // the straight path. Allow boarding once alongside its body.
-            auto &p = it->second.displayed;
-            auto from = player->GetMatrix()->pos;
-            float dx = from.X - p.x, dz = from.Z - p.z;
-            bool alongside = GetTickCount() - rideStart >= 1500 && dx * dx + dz * dz < 4.f;
-            if (distance > .85f && !alongside) {
-                float scale = 2.5f / distance;
-                player->Walk(Vector4(d.X * scale, 0, d.Z * scale, 0), false, false);
+        if (session->scene.count(user) && hasSeat(car, rideSeat) &&
+            it->second.displayed.distance2(session->scene.at(user).pose) < 64) {
+            approaching = false;
+            approved = true;
+            player->EnterVehicle(car, rideSeat, false, false);
+            approved = false;
+            if (field<uint8_t>(player, 0x7b1) || player->GetEnteringVehicle() == car ||
+                player->GetVehicle() == car)
                 return;
-            }
-            if (hasSeat(car, rideSeat)) {
-                approaching = false;
-                *player->GetVelocity() = {};
-                player->TeleportToVehicle(car, rideSeat, false);
-                if (player->GetVehicle() == car)
-                    return;
-            }
         }
     }
-    if (player && !player->GetVehicle())
-        *player->GetVelocity() = {};
     approaching = false;
     rideCar = 0;
 }
@@ -134,7 +126,10 @@ void nearest(bool ride) {
     for (auto &[id, r] : objects) {
         if (!r.car() || !handling(r.car()) || local.count(id) || !r.displayed.health)
             continue;
-        auto &p = r.displayed;
+        auto h = handling(r.car());
+        auto table = field<uintptr_t *>(h, 0);
+        alignas(16) Matrix m;
+        reinterpret_cast<Matrix *(__thiscall *)(CHandling *, Matrix *)>(table[2])(h, &m);
         // Compare door locations, so a car across the road cannot win by its centre.
         for (Id door = ride ? 1 : 0; door <= (ride ? 3u : 1u); ++door) {
             // Use the same seat check as CCharacter::EnterVehicle. A two-door
@@ -143,8 +138,7 @@ void nearest(bool ride) {
                 continue;
             if (ride && occupiedSeat(id, door))
                 continue;
-            auto d = doorOffset(p, door, from);
-            float dist = d.X * d.X + d.Y * d.Y + d.Z * d.Z;
+            float dist = seatDistance(r.car(), m, door, from);
             if (dist < best) {
                 target = id;
                 seat = door;
@@ -168,8 +162,19 @@ void entryFrame() {
         sinceE = requestedCar = 0;
         return;
     }
-    if (rideCar && (!player || !objects.count(rideCar) || player->GetVehicle() != objects.at(rideCar).car()))
-        rideCar = 0;
+    if (rideCar) {
+        auto car = objects.count(rideCar) ? objects.at(rideCar).car() : nullptr;
+        if (!car || !player ||
+            (player->GetVehicle() != car &&
+             (GetTickCount() - rideStart >= 7800 ||
+              (player->GetEnteringVehicle() != car && !field<uint8_t>(player, 0x7b1)))))
+            rideCar = 0;
+        else if (!player->GetVehicle()) {
+            sinceE = requestedCar = 0;
+            waitForRelease = down;
+            return;
+        }
+    }
     if (cancelled || blocked() || !player || !user) {
         sinceE = requestedCar = 0;
         waitForRelease = down;
@@ -180,9 +185,8 @@ void entryFrame() {
         return;
     }
     if (player->GetVehicle()) {
-        if (passenger() && down) {
+        if (passenger() && down && !field<uint8_t>(player, 0x7b2)) {
             player->ExitVehicle(0, 0, 0);
-            rideCar = 0;
             waitForRelease = true;
         }
         sinceE = requestedCar = 0;
@@ -220,18 +224,31 @@ int textInput(lua_State *L) {
     lua_pushlstring(L, result.data(), result.size());
     return 1;
 }
-int draw(lua_State *L) {
+static DWORD color(lua_State *L, int first) {
+    auto channel = [&](int i) { return DWORD(std::clamp<lua_Integer>(luaL_optinteger(L, i, 255), 0, 255)); };
+    return channel(first + 3) << 24 | channel(first) << 16 | channel(first + 1) << 8 | channel(first + 2);
+}
+int rect(lua_State *L) {
+    float x = luaL_checknumber(L, 1), y = luaL_checknumber(L, 2), w = luaL_checknumber(L, 3),
+          h = luaL_checknumber(L, 4);
+    if (std::abs(x) < 32768 && std::abs(y) < 32768 && w > 0 && h > 0 && w < 32768 && h < 32768 &&
+        Overlay::labels.size() < 512)
+        Overlay::labels.push_back({"", x, y, 0, color(L, 5), false, w, h});
+    return 0;
+}
+int draw(lua_State *L, bool attached) {
     size_t length;
     auto text = luaL_checklstring(L, 1, &length);
-    float x = float(luaL_checknumber(L, 2)), y = float(luaL_checknumber(L, 3));
+    Id entity = attached ? Id(luaL_checkinteger(L, 2)) : 0;
+    if (attached && !entity)
+        return 0;
+    float x = attached ? 0.f : float(luaL_checknumber(L, 2)), y = float(luaL_checknumber(L, 3));
     if (length && length <= 256 && std::abs(x) < 32768 && std::abs(y) < 32768 &&
-        Overlay::labels.size() < 128) {
-        auto channel = [&](int i) {
-            return DWORD(std::clamp<lua_Integer>(luaL_optinteger(L, i, 255), 0, 255));
-        };
+        Overlay::labels.size() < 512) {
         int size = std::clamp<int>(int(luaL_optinteger(L, 4, 18)), 8, 80);
-        DWORD color = channel(8) << 24 | channel(5) << 16 | channel(6) << 8 | channel(7);
-        Overlay::labels.push_back({std::string(text, length), x, y, size, color, lua_toboolean(L, 9) != 0});
+        Overlay::labels.push_back({std::string(text, length), x, attached ? -float(size) : y, size,
+                                   color(L, 5), attached || lua_toboolean(L, 9) != 0, 0, 0, entity,
+                                   attached ? y : 0});
     }
     return 0;
 }
