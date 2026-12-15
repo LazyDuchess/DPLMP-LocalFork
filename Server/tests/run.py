@@ -58,8 +58,8 @@ end
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as query:
                 query.settimeout(2)
                 query.connect(("127.0.0.1", port))
-                query.send(b"DPLMP/7 ERA?")
-                assert query.recv(64) == b"DPLMP/7 " + year[-2:].encode()
+                query.send(b"DPLMP/8 ERA?")
+                assert query.recv(64) == b"DPLMP/8 " + year[-2:].encode()
             if setting:
                 subprocess.run([sys.argv[2], str(port), year], check=True, timeout=12)
         finally:

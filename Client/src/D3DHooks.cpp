@@ -23,14 +23,14 @@ namespace D3DHooks {
     enum eD3D9Device : int {
         Reset = 16,
         Present = 17,
-        EndScene = 42,
         CreateVertexShader = 91,
         CreatePixelShader = 106,
         SetPixelShader = 107
     };
 
     static InlineHook createDeviceHook{};
-    static InlineHook endSceneHook{};
+    static InlineHook presentHook{};
+    static IDirect3DDevice9* gameDevice = nullptr;
     static InlineHook createPixelShaderHook{};
 
     static XXH64_hash_t const seed = 0;
@@ -118,21 +118,46 @@ namespace D3DHooks {
         return resetHook.stdcall<HRESULT>(device, params);
     }
 
-    static HRESULT __stdcall EndScene_Hook(IDirect3DDevice9* device) {
-        ExtractMode = false;
-        Overlay::render(device);
-        HRESULT res = endSceneHook.stdcall<HRESULT>(device);
-        if (positionPending) {
-            positionPending = false;
-            PositionWindow();
+    // The game ends multiple scenes per frame, including offscreen map
+    // passes. Draw only on the primary swap chain just before presentation.
+    static void DrawOverlay(IDirect3DDevice9* device) {
+        IDirect3DSurface9* back = nullptr;
+        if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back))) return;
+        IDirect3DSurface9* target = nullptr;
+        if (SUCCEEDED(device->GetRenderTarget(0, &target))) {
+            D3DSURFACE_DESC desc{};
+            D3DVIEWPORT9 saved{};
+            if (target == back && SUCCEEDED(back->GetDesc(&desc)) &&
+                SUCCEEDED(device->GetViewport(&saved)) && SUCCEEDED(device->BeginScene())) {
+                D3DVIEWPORT9 full{0, 0, desc.Width, desc.Height, 0.f, 1.f};
+                if (SUCCEEDED(device->SetViewport(&full))) {
+                    Overlay::render(device);
+                    device->SetViewport(&saved);
+                }
+                device->EndScene();
+            }
+            target->Release();
         }
-        return res;
+        back->Release();
+    }
+
+    static HRESULT __stdcall Present_Hook(IDirect3DDevice9* device, const RECT* src, const RECT* dst,
+                                          HWND window, const RGNDATA* dirty) {
+        if (device == gameDevice) {
+            ExtractMode = false;
+            DrawOverlay(device);
+            if (positionPending) {
+                positionPending = false;
+                PositionWindow();
+            }
+        }
+        return presentHook.stdcall<HRESULT>(device, src, dst, window, dirty);
     }
 
     static void HookDevice(void** deviceVTable) {
         if (LocalSlot)
             resetHook = InlineHook::Create(deviceVTable[eD3D9Device::Reset], Reset_Hook);
-        endSceneHook = InlineHook::Create(deviceVTable[eD3D9Device::EndScene], EndScene_Hook);
+        presentHook = InlineHook::Create(deviceVTable[eD3D9Device::Present], Present_Hook);
         createPixelShaderHook = InlineHook::Create(deviceVTable[eD3D9Device::CreatePixelShader], CreatePixelShader_Hook);
     }
 
@@ -156,6 +181,7 @@ namespace D3DHooks {
             hookedDevice = true;
             IDirect3DDevice9* device = *ppDevice;
             void** deviceVTable = *(void***)device;
+            gameDevice = device;
             HookDevice(deviceVTable);
         }
 

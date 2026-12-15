@@ -11,7 +11,7 @@
 
 namespace mp {
 using Id = uint32_t;
-constexpr Id Protocol = 0x44504c07, ScriptLimit = 65536, PayloadLimit = 4096;
+constexpr Id Protocol = 0x44504c08, ScriptLimit = 65536, PayloadLimit = 4096;
 constexpr Id Then = 1978, Now = 2006;
 constexpr int levelForEra(Id era) { return era == Then ? 7 : 24; }
 enum Message : Id {
@@ -47,6 +47,7 @@ constexpr Id VehicleExploded = 16;
 enum Action : Id { Strafe = 1, Scared = 2, Crouch = 4, Duck = 8, Aim = 16, Reload = 32 };
 // Entry and exit commands are latched until replaced. A serial prevents a
 // repeated snapshot from restarting the animation.
+enum EntryOption : Id { TakeDriverSeat = 1, CommitEntry = 2, PassengerApproval = 4 };
 enum Ride : Id { Enter = 1, Hijack = 2, Leave = 3, Bail = 4, Evicted = 5 };
 struct Transition {
     Id serial = 0, car = 0, action = 0, door = 0, options = 0;
@@ -55,6 +56,9 @@ struct Transition {
                options == b.options;
     }
 };
+// The two fall clips recover into idle and locomotion respectively.
+// Keep the variant on landing for observers that missed the airborne tick.
+enum FallPhase : Id { Grounded, FallIdle, FallMoving, LandIdle, LandMoving };
 struct Pose {
     float x = 0, y = 0, z = 0, yaw = 0, health = 1;
     Id car = 0, seat = 0;
@@ -64,10 +68,12 @@ struct Pose {
     Id actions = 0, held = 0, shots = 0, reloads = 0, strike = 0, target = 0;
     float vx = 0, vy = 0, vz = 0, aimX = 0, aimY = 0, aimZ = 0;
     Transition ride;
+    Id fall = Grounded;
     bool valid() const {
         if (ride.action > Evicted || ride.door > 8 || ride.options > 3)
             return false;
-        if (actions > 63 || held > 15 || buttons > 31 || std::abs(vx) > 100 || std::abs(vz) > 100 ||
+        if (fall > LandMoving || actions > 63 || held > 15 || buttons > 31 || std::abs(vx) > 100 ||
+            std::abs(vz) > 100 ||
             !(std::abs(vy) <= 100 && std::isfinite(vx) && std::isfinite(vz) && std::abs(aimX) < 30000 &&
               std::abs(aimY) < 30000 && std::abs(aimZ) < 30000))
             return false;
@@ -75,8 +81,8 @@ struct Pose {
                health >= 0 && health <= 1 && seat <= 8 && std::abs(pitch) <= 4 && std::abs(roll) <= 4;
     }
     bool operator==(const Pose &b) const {
-        return ride == b.ride && x == b.x && y == b.y && z == b.z && yaw == b.yaw && health == b.health &&
-               car == b.car && seat == b.seat && pitch == b.pitch && roll == b.roll &&
+        return fall == b.fall && ride == b.ride && x == b.x && y == b.y && z == b.z && yaw == b.yaw &&
+               health == b.health && car == b.car && seat == b.seat && pitch == b.pitch && roll == b.roll &&
                controls == b.controls && buttons == b.buttons && panels == b.panels && actions == b.actions &&
                held == b.held && shots == b.shots && reloads == b.reloads && strike == b.strike &&
                target == b.target && vx == b.vx && vy == b.vy && vz == b.vz && aimX == b.aimX &&
@@ -250,7 +256,7 @@ struct Packet {
                 .put(p.ride.action | (p.ride.door << 8) | (p.ride.options << 16));
             put(p.car)
                 .put(p.seat)
-                .put(p.actions | (p.held << 8))
+                .put(p.actions | (p.held << 8) | (p.fall << 16))
                 .put(p.shots)
                 .put(p.reloads)
                 .put(p.strike)
@@ -317,7 +323,8 @@ struct Packet {
             p.seat = get();
             Id flags = get();
             p.actions = flags & 255;
-            p.held = flags >> 8;
+            p.held = (flags >> 8) & 255;
+            p.fall = flags >> 16;
             p.shots = get();
             p.reloads = get();
             p.strike = get();

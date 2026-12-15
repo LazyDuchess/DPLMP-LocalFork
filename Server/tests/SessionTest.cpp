@@ -130,6 +130,10 @@ int main(int argc, char **argv) {
         cursor.start(left);
         if (cursor.buffered(1).x != left.x)
             throw std::runtime_error("stale car after correction");
+        Pose invalidFall;
+        invalidFall.fall = LandMoving + 1;
+        if (invalidFall.valid())
+            throw std::runtime_error("unknown fall phase accepted");
         Pose base;
         base.panels[0] = {{1024, 0, 0, 0, 1024, 0, 0, 0, 1024, 0, 0, 0}, true};
         Packet full(Input), delta(Input);
@@ -195,6 +199,17 @@ int main(int argc, char **argv) {
         b.send("probe", "origin", "");
         wait("authoritative teleport",
              [&] { return b.scene.at(alice).pose.x == 0 && a->scene.at(bob).pose.x == 0; });
+        auto fallPose = a->scene.at(alice).pose;
+        for (Id phase : {FallIdle, LandIdle, Grounded, FallMoving, LandMoving, Grounded}) {
+            fallPose.fall = phase;
+            fallPose.y = (phase == FallIdle || phase == FallMoving) ? 6.f : 0.f;
+            x.changes[alice] = fallPose;
+            wait(("owner fall and landing phase " + std::to_string(phase)).c_str(), [&] {
+                auto &p = b.scene.at(alice).pose;
+                return p.fall == phase && p.y == fallPose.y;
+            });
+        }
+        x.changes.clear();
         auto press = [&](int key) {
             x.key = key;
             a->update(.01);
@@ -261,24 +276,35 @@ int main(int argc, char **argv) {
         a->requestEntry(car, 1, 1, 0);
         a->send("probe", "echo", "reserved");
         wait("another rider cannot take the reserved seat", [&] { return x.note == "reserved" && !x.entry; });
+        // Exercise both joining an occupied car and boarding before the driver.
+        auto drive = [&] {
+            a->requestEntry(car, 0, 0, 0);
+            wait("driver approval", [&] { return x.entry == car; });
+            auto driver = a->scene.at(alice).pose;
+            driver.car = car;
+            x.changes[alice] = driver;
+            wait("driver priority",
+                 [&] { return a->scene.at(car).owner == alice && b.scene.at(alice).pose.car == car; });
+        };
+        if (era == Now)
+            drive();
         seat.ride = {1, car, Enter, 1};
         y.changes[bob] = seat;
         y.changes[bob].car = y.changes[bob].seat = 0;
         wait("passenger approach before seat assignment", [&] {
             auto &p = a->scene.at(bob).pose;
-            return p.ride.action == Enter && p.ride.door == 1 && !p.car;
+            return p.ride.action == Enter && p.ride.door == 1 && p.ride.options == CommitEntry && !p.car;
         });
         y.changes[bob] = seat;
-        seat.ride = {};
-        wait("passenger without control",
-             [&] { return b.scene.at(car).owner != bob && b.scene.at(bob).pose.car == car; });
+        y.changes[bob].fall = FallMoving;
+        wait("passenger seated without control or stale fall state", [&] {
+            auto &p = a->scene.at(bob).pose;
+            return p.car == car && p.seat == 1 && p.fall == Grounded && b.scene.at(car).owner != bob &&
+                   b.scene.at(bob).pose.car == car;
+        });
         y.changes.clear();
-        a->requestEntry(car, 0, 0, 0);
-        wait("driver approval", [&] { return x.entry == car; });
-        seat.seat = 0;
-        x.changes[alice] = seat;
-        wait("driver priority",
-             [&] { return a->scene.at(car).owner == alice && a->scene.at(alice).pose.car == car; });
+        if (era == Then)
+            drive();
         b.send("sandbox", "equip", era == Then ? "0" : "7");
         wait("passenger equipment", [&] { return a->scene.at(bob).weapon != 0; });
         auto rider = b.scene.at(bob).pose;

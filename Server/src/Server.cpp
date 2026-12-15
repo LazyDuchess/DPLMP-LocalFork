@@ -93,7 +93,7 @@ void Server::load(const fs::path &config) {
 // The launcher needs the level before DPL initializes. No player slot or Lua
 // join event is allocated for this unconnected query on the game port.
 template <Id Era> static int ENET_CALLBACK queryEra(ENetHost *host, void *) {
-    constexpr char query[] = "DPLMP/7 ERA?";
+    constexpr char query[] = "DPLMP/8 ERA?";
     if (host->receivedDataLength != sizeof(query) - 1 ||
         std::memcmp(host->receivedData, query, sizeof(query) - 1) != 0)
         return 0;
@@ -482,7 +482,8 @@ void Server::receive(Connection &c, Packet &p) {
             boarding.erase(id);
             if (enter && granted && c.entrySeat && c.entryCar == ride.car && ride.door == c.entrySeat) {
                 ride.action = Enter;
-                ride.options = 0;
+                // A passenger commits the selected seat without sliding to the wheel.
+                ride.options = CommitEntry;
             } else if (enter && driverGrant && c.entryCar == ride.car) {
                 bool hijacking = ride.action == Hijack;
                 ride.action = Enter;
@@ -532,6 +533,8 @@ void Server::receive(Connection &c, Packet &p) {
         pose.buttons &= ~VehicleExploded; // step latches once for all destruction paths
     }
     pose.health = std::min(e.pose.health, pose.health);
+    if (pose.car || !pose.health)
+        pose.fall = Grounded;
     e.pose = pose;
 }
 void Server::disconnect(ENetPeer *peer) {
@@ -706,7 +709,7 @@ void Server::entry(Connection &c, Packet &p) {
     c.entryCar = car;
     c.entrySeat = seat;
     c.entryTick = tick;
-    Packet(Entry).put(car).put(door).put(seat ? 4u : options).send(c.peer);
+    Packet(Entry).put(car).put(door).put(seat ? PassengerApproval : options).send(c.peer);
 }
 void Server::blast(Id world, Id source, const Pose &center) {
     // Snapshot victims before invoking packages. Damage may destroy entities.

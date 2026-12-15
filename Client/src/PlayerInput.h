@@ -62,7 +62,7 @@ void driveSeat(Id car, Id door, Id options) override {
     if (door > 8 || !handling(v) || !hasSeat(v, door) || field<uint8_t>(v, 0x45c) ||
         player->GetEnteringVehicle() || field<uint8_t>(player, 0x7b1))
         return;
-    if (options == 4) {
+    if (options == PassengerApproval) {
         if (!door || door > 3 || occupiedSeat(car, door) || !canRide(v))
             return;
         rideCar = car;
@@ -73,7 +73,7 @@ void driveSeat(Id car, Id door, Id options) override {
     }
     rideCar = 0;
     approved = true;
-    player->EnterVehicle(v, door, options & 1, options & 2);
+    player->EnterVehicle(v, door, options & TakeDriverSeat, options & CommitEntry);
     approved = false;
 }
 static bool hasSeat(CVehicle *v, Id door) {
@@ -105,7 +105,9 @@ void approachSeat() {
             it->second.displayed.distance2(session->scene.at(user).pose) < 64) {
             approaching = false;
             approved = true;
-            player->EnterVehicle(car, rideSeat, false, false);
+            // The final flag commits the occupant when the animation ends.
+            // Clearing it takes the abort path at 0x51c04d.
+            player->EnterVehicle(car, rideSeat, false, true);
             approved = false;
             if (field<uint8_t>(player, 0x7b1) || player->GetEnteringVehicle() == car ||
                 player->GetVehicle() == car)

@@ -99,14 +99,17 @@ static void updateInventory(Replica &r, CCharacter *ch, const Entity &e) {
     if (e.weapon) {
         equip(e.weapon);
     } else {
-        // HolsterWeapon only queues a request. Let the character step finish
-        // with its current item before releasing any inventory entries.
-        if (!r.stripping || ch->ValidWeapon()) {
-            if (!r.stripping || !field<uint8_t>(ch, 0x7ae))
-                ch->HolsterWeapon();
+        if (!r.stripping) {
+            stripHeld(ch);
+            r.ped.input.held = 0;
+            r.ped.input.actions &= ~(Aim | Reload);
             r.stripping = true;
             return;
         }
+        // A draw already submitted by the driver can complete on that
+        // last step. Clear it again before releasing the backing list.
+        if (ch->ValidWeapon() || field<void *>(ch, 0x5c4) || field<int>(ch, 0x650))
+            stripHeld(ch);
         auto life = CLifeSystem::GetInstance();
         auto localPlayer = life ? life->GetPlayer() : nullptr;
         auto driver = localPlayer ? localPlayer->GetDriverBehaviour() : nullptr;
@@ -459,8 +462,8 @@ class Adapter final : public Game {
             if (cmd.action == Enter || cmd.action == Hijack) {
                 if (handling(car) && hasSeat(car, cmd.door) && !ch->GetVehicle() &&
                     ch->GetEnteringVehicle() != car)
-                    ch->EnterVehicle(car, cmd.door, (cmd.options & 1) || cmd.action == Hijack,
-                                     cmd.options & 2);
+                    ch->EnterVehicle(car, cmd.door, (cmd.options & TakeDriverSeat) || cmd.action == Hijack,
+                                     cmd.options & CommitEntry);
                 r.grace = cmd.action == Hijack ? 4.f : 3.5f;
             } else if (ch->GetVehicle() == car) {
                 ch->ExitVehicle(cmd.action == Bail      ? 5
@@ -509,6 +512,19 @@ class Adapter final : public Game {
                 r.drive = d;
                 break;
             }
+    }
+    void syncGround(void *state) {
+        auto ch = field<CCharacter *>(state, 4);
+        if (!ch)
+            return;
+        for (auto &[id, r] : objects) {
+            if (r.character != ch || r.owned || !r.ped.active || r.grace > 0 || r.reaction > 0)
+                continue;
+            auto &p = r.ped.input;
+            if (p.health && !p.car && state == onFoot(ch))
+                field<uint8_t>(state, 0xba) = p.fall == FallIdle || p.fall == FallMoving;
+            break;
+        }
     }
     void step(CCharacter *ch) {
         for (auto &[id, r] : objects) {
@@ -740,7 +756,8 @@ class Adapter final : public Game {
                 return; // wait for streamed vehicle before sampling
             if (!animating && ch->GetVehicle() && ch->GetVehicle() != car)
                 ch->EjectFromVehicle();
-            if (!animating && car && handling(car) && hasSeat(car, p.seat) && !ch->GetVehicle()) {
+            if (!animating && car && handling(car) && hasSeat(car, p.seat) && !ch->GetVehicle() &&
+                !ch->GetEnteringVehicle() && !field<uint8_t>(ch, 0x7b1)) {
                 // The previous driver can still be playing the exit animation.
                 auto driver = field<CCharacter *>(car, 0x4e4);
                 if (p.seat || !driver || driver == ch || !isPlayer(driver))
@@ -779,6 +796,13 @@ class Adapter final : public Game {
             field<int>(ch, 0x790) = int(e.variant);
         if (mine)
             updateInventory(r, ch, e);
+        else if (r.grant != e.grant && p.health) {
+            if (!e.weapon && !p.held) {
+                stripHeld(ch);
+                r.ped.drawn = 0;
+            }
+            r.grant = e.grant;
+        }
         r.revision = e.revision;
     }
     bool sample(const Entity &e, Pose &p) override {
@@ -810,6 +834,11 @@ class Adapter final : public Game {
         p.z = m.pos.Z;
         p.yaw = atan2f(m.forward.X, m.forward.Z);
         p.health = std::clamp(ch->GetHealth(), 0.f, 1.f);
+        p.fall = fallPhase(ch);
+        if (r.stripping) {
+            p.held = 0;
+            p.actions &= ~(Aim | Reload);
+        }
         p.car = p.seat = 0;
         if (auto car = ch->GetVehicle()) {
             for (auto &[id, x] : objects)
@@ -1120,6 +1149,12 @@ static void __fastcall bikeControls(CHandling *h, void *, Drive *d) {
     game.controls(h, *d);
     bikeInput.thiscall(h, d);
 }
+static InlineHook fallWait;
+static void __fastcall waitForLanding(void *state, void *) {
+    if (session)
+        game.syncGround(state);
+    fallWait.thiscall(state);
+}
 static void __fastcall characterUpdate(CCharacter *ch, void *) {
     game.step(ch);
     characterStep.thiscall(ch);
@@ -1140,7 +1175,7 @@ static void __fastcall mapUpdate(void *manager, void *, void *map) {
         game.mapItems(map);
 }
 void InstallHooks() {
-    // EndScene sees both the final camera and the pose for this frame.
+    // Project on the final back buffer with this frame's camera and character pose.
     Overlay::projectEntity = [](const Overlay::Label &l, float &x, float &y) {
         Pose p;
         if (!mainViewport || !game.displayedPosition(l.entity, p))
@@ -1184,6 +1219,7 @@ void InstallHooks() {
     takeDamage = InlineHook::Create(0x4efc97, damageUpdate);
     carInput = InlineHook::Create(0x58cb57, carControls);
     bikeInput = InlineHook::Create(0x588c40, bikeControls);
+    fallWait = InlineHook::Create(0x5141f6, waitForLanding);
     characterStep = InlineHook::Create(0x4f1b45, characterUpdate);
     messageMelee = InlineHook::Create(0x4ebe71, meleeUpdate);
     fireWeapon = InlineHook::Create(0x525268, weaponUpdate);

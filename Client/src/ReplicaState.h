@@ -106,6 +106,54 @@ static void restorePanels(CVehicle *car, const Pose &p, Panels &previous) {
     }
     previous = next;
 }
+// The retail on-foot state machine stores CharacterData and CCharacter
+// as its first two members. Never drive it during a vehicle transition.
+static void *onFoot(CCharacter *ch) {
+    auto data = reinterpret_cast<char *>(ch) + 0x10;
+    auto state = reinterpret_cast<char *>(ch) + 0x190;
+    if (ch->GetVehicle() || ch->GetEnteringVehicle() || field<int>(ch, 0x670) != 1 ||
+        field<void *>(state, 0) != data || field<CCharacter *>(state, 4) != ch)
+        return nullptr;
+    return state;
+}
+static Id fallPhase(CCharacter *ch) {
+    auto state = onFoot(ch);
+    if (!state || ch->GetHealth() <= 0)
+        return Grounded;
+    int mode = field<int>(state, 8);
+    bool moving = field<int>(ch, 0x624) == 0x82;
+    if (mode == 0x1b)
+        return moving ? FallMoving : FallIdle;
+    if (mode == 0x1c)
+        return moving ? LandMoving : LandIdle;
+    return Grounded;
+}
+static void stripHeld(CCharacter *ch) {
+    // HolsterWeapon only posts an animation request. Mirror the actual
+    // holster event (0x51e614) and cancel both pending draw references
+    // before the inventory can free the item they point at.
+    auto state = onFoot(ch);
+    field<void *>(ch, 0x5c4) = nullptr;
+    if (state) {
+        field<void *>(state, 0x60) = nullptr;
+        field<int>(state, 0x74) = 0;
+    }
+    for (int flag : {0x79e, 0x7aa, 0x7ab, 0x7ac, 0x7ad, 0x7ae})
+        field<uint8_t>(ch, flag) = 0;
+    reinterpret_cast<void(__thiscall *)(CCharacter *)>(0x4e814d)(ch);
+    field<int>(ch, 0x650) = 0;
+    field<Id>(ch, 0x678) =
+        reinterpret_cast<Id(__thiscall *)(void *)>(0x5c34d9)(reinterpret_cast<void *>(0x703d6c));
+    if (auto target = field<void *>(ch, 0x674))
+        reinterpret_cast<void(__thiscall *)(void *)>(0x520574)(target);
+    if (state) {
+        int mode = field<int>(state, 8);
+        if (mode == 1 || mode == 0xf || mode == 0x10)
+            ch->ForceIdleMode();
+        else
+            reinterpret_cast<void(__thiscall *)(void *)>(0x512477)(state);
+    }
+}
 struct PedState {
     Pose input;
     bool active = false;
@@ -113,6 +161,22 @@ struct PedState {
     bool requestingReload = false;
     Id reloads = 0;
     Id drawn = 0, shots = 0, strike = 0, actions = 0;
+    Id lastFall = Grounded;
+    void syncFall(CCharacter *ch) {
+        auto state = onFoot(ch);
+        if (!state || !input.fall) {
+            lastFall = Grounded;
+            return;
+        }
+        // Start the native sequence once. The wait/land step below
+        // releases it when the owner lands, including a late first pose.
+        bool moving = input.fall == FallMoving || input.fall == LandMoving;
+        int mode = field<int>(state, 8);
+        bool starting = lastFall == Grounded || (lastFall >= LandIdle && input.fall <= FallMoving);
+        if (starting && (mode != 0x1b || (field<int>(ch, 0x624) == 0x82) != moving))
+            reinterpret_cast<void(__thiscall *)(void *, bool, bool)>(0x5140ee)(state, !moving, true);
+        lastFall = input.fall;
+    }
     void capture(CCharacter *ch) {
         input.pitch = std::clamp(field<float>(ch, 0x408), -3.14f, 3.14f);
         // Capture both the input edge and the native automatic reload timer.
@@ -175,9 +239,12 @@ struct PedState {
     }
     void play(CCharacter *ch, CCharacter *victim) {
         auto &p = input;
-        if (p.health <= 0)
+        if (p.health <= 0) {
+            lastFall = Grounded;
             return;
-        if (!ch->GetVehicle()) {
+        }
+        syncFall(ch);
+        if (!ch->GetVehicle() && !p.fall) {
             ch->Walk(Vector4(p.vx, 0, p.vz, 0), p.actions & Strafe, p.actions & Scared);
             ch->Crouch(p.actions & Crouch, p.actions & Duck);
         }

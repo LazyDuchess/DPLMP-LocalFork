@@ -216,7 +216,7 @@ void Session::receive(Packet &p) {
         scene[e.id] = e;
     } else if (type == Entry) {
         Id car = p.get(), door = p.get(), options = p.get();
-        if (scene.count(car) && scene.at(car).kind == Vehicle && door <= 8 && options <= 4 &&
+        if (scene.count(car) && scene.at(car).kind == Vehicle && door <= 8 && options <= PassengerApproval &&
             blockers.empty())
             game.driveSeat(car, door, options);
     } else if (type == Scenery) {

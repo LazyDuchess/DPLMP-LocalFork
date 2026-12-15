@@ -52,7 +52,7 @@ namespace Launcher
         // Use the same resolved endpoint for discovery and the actual ENet connection.
         private static (string Address, string Era) QueryEra(string host, ushort port)
         {
-            byte[] request = Encoding.ASCII.GetBytes("DPLMP/7 ERA?");
+            byte[] request = Encoding.ASCII.GetBytes("DPLMP/8 ERA?");
             var addresses = Dns.GetHostAddresses(host);
             for (int attempt = 0; attempt < 3; ++attempt)
             {
@@ -66,7 +66,7 @@ namespace Launcher
                         socket.Send(request, request.Length);
                         IPEndPoint sender = null;
                         var reply = Encoding.ASCII.GetString(socket.Receive(ref sender));
-                        if (reply == "DPLMP/7 78" || reply == "DPLMP/7 06")
+                        if (reply == "DPLMP/8 78" || reply == "DPLMP/8 06")
                             return (address.ToString(), reply.Substring(8));
                     }
                     catch (SocketException) { /* Retry lost queries and alternate addresses. */ }
