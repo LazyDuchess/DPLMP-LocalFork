@@ -228,7 +228,63 @@ static void *mainViewport = nullptr;
 static InlineHook createGrenade, createRocket, stepGrenade, stepRocket;
 static InlineHook crashCamera;
 static InlineHook cameraUpdate, viewportDestroy, validWeapon, visualShot;
+// The viewport takes a world orientation followed by the eye position.
+// Keep native rotation and collision decisions. Filter only small changes
+// in the vehicle's camera-space offset, never the world-space camera path.
+struct PassengerCamera {
+    Id car = 0;
+    glm::vec3 anchor{}, offset{};
+    float elapsed = 0;
+    bool ready = false;
+
+    void follow(Id id, glm::vec3 position, float dt) {
+        if (car != id || glm::distance(anchor, position) > 10.f || elapsed + dt > .15f)
+            ready = false;
+        elapsed = car == id ? elapsed + dt : dt;
+        car = id;
+        anchor = position;
+    }
+
+    glm::vec3 adjust(glm::vec3 eye, glm::quat orientation) {
+        auto rotation = glm::normalize(orientation);
+        auto relative = glm::conjugate(rotation) * (eye - anchor);
+        float distance = glm::length(relative);
+        if (!(distance > 2.f && distance < 18.f)) {
+            ready = false;
+            return eye;
+        }
+        // Snap on camera cuts, abrupt wall avoidance or a new seat.
+        if (!ready || glm::distance(relative, offset) > 1.5f) {
+            offset = relative;
+            ready = true;
+            elapsed = 0;
+            return eye;
+        }
+        offset = glm::mix(offset, relative, 1.f - std::exp(-20.f * elapsed));
+        elapsed = 0;
+        auto correction = offset - relative;
+        float length = glm::length(correction);
+        if (length > .6f)
+            correction *= .6f / length;
+        return eye + rotation * correction;
+    }
+};
+static PassengerCamera followCamera;
+struct CameraView {
+    Vector4 rotation, eye;
+};
 static void __fastcall setCamera(void *viewport, void *, void *view, void *secondary) {
+    alignas(16) CameraView adjusted;
+    if (followCamera.car && view && !field<int>(viewport, 0xc) &&
+        field<uintptr_t>(viewport, 0) == 0x655910) {
+        adjusted = *static_cast<CameraView *>(view);
+        auto &q = adjusted.rotation;
+        auto eye = followCamera.adjust(glm::vec3(toGLM(adjusted.eye)), {q.W, q.X, q.Y, q.Z});
+        adjusted.eye = fromGLM(glm::vec4(eye, adjusted.eye.W));
+        if (secondary == view)
+            secondary = &adjusted;
+        view = &adjusted;
+    }
     cameraUpdate.thiscall(viewport, view, secondary);
     if (!field<int>(viewport, 0xc))
         CaptureViewport(viewport);
@@ -622,7 +678,25 @@ class Adapter final : public Game {
             Core::ResourceMgr->Release(Characters, r.model);
         objects.erase(it);
     }
+    void trackPassenger(float dt) {
+        // Use the same cached matrix as vehicleMatrix, after interpolation.
+        // Never retain native pointers across frames or vehicle removal.
+        if (player && session->scene.count(user)) {
+            auto &p = session->scene.at(user).pose;
+            auto it = objects.find(p.car);
+            if (p.health && p.seat && it != objects.end() && !it->second.owned &&
+                it->second.car() && player->GetVehicle() == it->second.car()) {
+                auto m = renderMatrices.find(it->second.controller);
+                if (m != renderMatrices.end()) {
+                    followCamera.follow(p.car, glm::vec3(toGLM(m->second.pos)), dt);
+                    return;
+                }
+            }
+        }
+        followCamera = {};
+    }
     void reset() override {
+        followCamera = {};
         renderMatrices.clear();
         props.reset();
         Overlay::labels.clear();
@@ -1264,6 +1338,7 @@ void Update(CCharacter *player, float dt) {
             session->emit(e);
         game.outgoing.clear();
         session->update(dt);
+        game.trackPassenger(dt);
         for (auto id : game.hits)
             for (auto &[name, vm] : session->scripts)
                 vm->call("onHit", id);

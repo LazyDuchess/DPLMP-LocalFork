@@ -216,6 +216,24 @@ int main(int argc, char **argv) {
             x.key = 0;
             a->update(.01);
         };
+        press(120);
+        if (a->blockers.size() != 1)
+            throw std::runtime_error("travel input blocker");
+        press(27);
+        a->send("sandbox", "travel", "999");
+        a->send("probe", "echo", "invalid destination");
+        wait("cancel and invalid destination keep position", [&] {
+            return x.note == "invalid destination" && a->blockers.empty() && a->scene.at(alice).pose.x == 0;
+        });
+        press(120);
+        press(37);
+        press(120);
+        wait("F9 wraps to last spawn and replicates teleport", [&] {
+            auto &p = b.scene.at(alice).pose;
+            return a->blockers.empty() && p.x == 4563.16f && p.z == -539.35f && p.yaw == 1.601f;
+        });
+        a->send("probe", "origin", "");
+        wait("return from spawn menu test", [&] { return b.scene.at(alice).pose.x == 0; });
         wait("named player arrows",
              [&] { return x.markers[alice] == "arrow:Alice" && x.markers[bob] == "arrow:Bob"; });
         press(160);

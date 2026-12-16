@@ -196,8 +196,9 @@ void entryFrame() {
     }
     if (down && !sinceE)
         sinceE = GetTickCount();
-    if (sinceE && (!down || GetTickCount() - sinceE >= 1000)) {
-        nearest(GetTickCount() - sinceE >= 1000);
+    const bool ride = GetTickCount() - sinceE >= 500;
+    if (sinceE && (!down || ride)) {
+        nearest(ride);
         waitForRelease = down;
         sinceE = requestedCar = 0;
     }

@@ -19,6 +19,11 @@ end
 
 function onJoin(id)
     respawn(id)
+    local labels = {}
+    for i,p in ipairs(points) do
+        labels[i] = string.format("Spawn %d  (%.0f, %.0f)", i, p[1], p[3])
+    end
+    send(id, "points", table.concat(labels, "|"))
     send(id, "time", tostring(math.floor(clock)))
 end
 
@@ -74,7 +79,10 @@ function onPacket(id, tag, data)
     end
     local n = tonumber(data)
     if not n or n<0 or n>0x7fffffff or n%1 ~= 0 or deaths[id] or health(id) <= 0 then return end
-    if tag == "car" and n>=0 and n<=97 and n~=55 then
+    if tag == "travel" then
+        local p = points[n]
+        if p then teleport(id, p[1],p[2],p[3],p[4]) end
+    elseif tag == "car" and n>=0 and n<=97 and n~=55 then
         if (cooldown[id] or 0)>elapsed then return end
         cooldown[id] = elapsed + 0.5
         if cars[id] then destroy(cars[id]) end

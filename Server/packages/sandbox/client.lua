@@ -1,4 +1,5 @@
 local menu, car, item = nil, 0, 0
+local points, point = {}, 1
 local first = era()==1978 and 0 or 7
 local labels = era()==1978
     and {"Revolver","Glock","Magnum","Uzi","AR10","Shotgun","Grenade Launcher"}
@@ -53,6 +54,10 @@ function onPacket(tag, data)
         table.insert(lines,{text=data,age=0})
         if #lines>6 then table.remove(lines,1) end
     end
+    if tag == "points" then
+        points, point = {}, 1
+        for label in data:gmatch("[^|]+") do table.insert(points, label) end
+    end
     if tag == "time" then setTime(tonumber(data)) end
     if tag == "myCar" then
         if carMarker then destroyMarker(carMarker) end
@@ -91,6 +96,8 @@ local function show()
         if not x then close() return end
         preview = localVehicle(car, x,y,z-3,1.5708)
         notify(models[car+1].."   < >   F7 spawn   Esc cancel")
+    elseif menu == "travel" then
+        notify(points[point].."   < >   F9 teleport   Esc cancel")
     else
         notify(labels[item+1].."   < >   F8 equip")
     end
@@ -208,11 +215,12 @@ function onFrame()
         return
     end
     local action = keyPressed(118) and "car" or (keyPressed(119) and "equip")
+        or (keyPressed(120) and #points>0 and "travel")
     if action then
         local confirm = action == menu
         close()
         if confirm then
-            send(action, tostring(action=="car" and car or first+item))
+            send(action, tostring(action=="car" and car or action=="travel" and point or first+item))
         else
             blocker=pushInputBlocker()
             menu = action
@@ -223,6 +231,8 @@ function onFrame()
         if step ~= 0 then
             if menu=="car" then
                 repeat car=(car+step)%98 until car~=55
+            elseif menu=="travel" then
+                point=(point-1+step)%#points+1
             else
                 item=(item+step)%#labels
             end
