@@ -93,7 +93,7 @@ void Server::load(const fs::path &config) {
 // The launcher needs the level before DPL initializes. No player slot or Lua
 // join event is allocated for this unconnected query on the game port.
 template <Id Era> static int ENET_CALLBACK queryEra(ENetHost *host, void *) {
-    constexpr char query[] = "DPLMP/8 ERA?";
+    constexpr char query[] = "DPLMP/9 ERA?";
     if (host->receivedDataLength != sizeof(query) - 1 ||
         std::memcmp(host->receivedData, query, sizeof(query) - 1) != 0)
         return 0;
@@ -644,13 +644,31 @@ void Server::breakProp(Connection &c, Packet &packet) {
     auto &log = props[world];
     bool accepted = log.broken.count(key);
     if (!accepted && log.broken.size() < 32768 && propOwner(world, pos) == c.id) {
-        if (force) {
+        if (flags & 4) {
+            Id count = packet.get();
+            if (!force || !count || count > MaxFragments || transient)
+                return;
+            Fragments pieces;
+            for (Id i = 0; i < count; ++i) {
+                Id slot = packet.get();
+                auto pose = packet.rigid();
+                if (!slot || slot > MaxFragments || pose.distance2(pos) > 400 ||
+                    !pieces.emplace(slot, pose).second)
+                    return;
+            }
+            // Commit the entire group together. At capacity leave the static
+            // object broken without creating unsupervised physical replicas.
+            if (log.bodies.size() + count <= 1024)
+                for (auto &[slot, pose] : pieces)
+                    log.bodies[fragmentKey(key, slot)] = {pose, float(force) / 100.f, c.id};
+        } else if (force) {
             auto pose = packet.rigid();
             if (pose.distance2(pos) > 400)
                 return;
-            if (!transient && log.bodies.size() < 1024)
-                log.bodies[key] = {pose, float(force) / 100.f, c.id};
-            else {
+            if (!transient) {
+                if (log.bodies.size() < 1024)
+                    log.bodies[key] = {pose, float(force) / 100.f, c.id};
+            } else {
                 // A shattered object has no single persistent body. Replay
                 // its impact once on nearby clients, never on late joins.
                 for (auto &[peer, other] : clients)

@@ -125,7 +125,7 @@ class Session {
     Id nextBlocker = 1;
     bool requestEntry(Id car, Id seat, Id door, Id options);
     void breakProp(PropKey key, const Pose &pos, const LooseProp *body = nullptr, bool explosive = false,
-                   bool transient = false);
+                   bool transient = false, const Fragments &pieces = {});
     void moveProp(PropKey key, Id generation, const Pose &pose);
     Id tickRate() const { return rate; }
     void emit(const Effect &e);

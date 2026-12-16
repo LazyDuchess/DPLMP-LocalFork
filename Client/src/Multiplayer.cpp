@@ -65,6 +65,12 @@ struct Replica {
     float grace = 0, reaction = 0;
     bool eviction = false;
     bool waitingForDoor = false;
+    glm::vec2 approachVelocity{};
+    float approachHold = 0;
+    void approach(glm::vec2 velocity) {
+        approachVelocity = velocity;
+        approachHold = .12f;
+    }
     AutoPtr<CCharacter, int> actor{};
     std::shared_ptr<VehicleSpawnRequest> vehicle;
     Id model = 0, revision = 0, grant = 0;
@@ -182,7 +188,7 @@ template <bool bike> static Matrix *__fastcall vehiclePose(CHandling *h, void *,
     auto i = renderMatrices.find(h);
     if (i == renderMatrices.end())
         return (bike ? bikePose : carPose).thiscall<Matrix *>(h, out);
-    *out = i->second;
+    *out = passengerFrame.latched ? passengerFrame.use(h, i->second) : i->second;
     return out;
 }
 template <bool bike> static Matrix *__fastcall vehicleMatrix(CHandling *h, void *, Matrix *out, float alpha) {
@@ -254,7 +260,6 @@ static void *mainViewport = nullptr;
 static InlineHook createGrenade, createRocket, stepGrenade, stepRocket;
 static InlineHook crashCamera;
 static InlineHook cameraUpdate, viewportDestroy, validWeapon, visualShot;
-// The viewport takes a world orientation followed by the eye position.
 // Keep the car at the same camera-space position during travel. Smoothing
 // toward every native eye sample also tracks persistent physics drift.
 struct PassengerCamera {
@@ -305,30 +310,22 @@ struct PassengerCamera {
     }
 };
 static PassengerCamera followCamera;
-struct CameraView {
-    Vector4 rotation, eye;
-};
-static void __fastcall setCamera(void *viewport, void *, void *view, void *secondary) {
-    alignas(16) CameraView adjusted;
-    auto target = renderMatrices.find(passengerFrame.target);
-    // The map also sets up a viewport. It must not reset the chase
-    // camera's offset, even if its eye is far from the car.
-    auto site = CALL_SITE;
-    if (followCamera.car && target != renderMatrices.end() && view && site != 0x4b9dba && site != 0x4b9e7b &&
-        !field<int>(viewport, 0xc) && field<uintptr_t>(viewport, 0) == 0x655910) {
-        const auto &shown = passengerFrame.use(passengerFrame.target, target->second);
-        followCamera.anchor = glm::vec3(toGLM(shown.pos));
-        adjusted = *static_cast<CameraView *>(view);
-        auto &q = adjusted.rotation;
-        auto eye = followCamera.adjust(glm::vec3(toGLM(adjusted.eye)), {q.W, q.X, q.Y, q.Z});
-        adjusted.eye = fromGLM(glm::vec4(eye, adjusted.eye.W));
-        if (secondary == view)
-            secondary = &adjusted;
-        view = &adjusted;
+// GameCamera::Draw calls IViewport::SetCameraToWorldTransform (+0xa8).
+// Only adjust that pass. Other callers include the map and reflections.
+static void __fastcall setCamera(void *viewport, void *, Matrix *view) {
+    alignas(16) Matrix adjusted;
+    if (CALL_SITE == 0x55b179 && view && followCamera.car) {
+        auto target = renderMatrices.find(passengerFrame.target);
+        if (target != renderMatrices.end()) {
+            const auto &shown = passengerFrame.use(passengerFrame.target, target->second);
+            followCamera.anchor = glm::vec3(toGLM(shown.pos));
+            adjusted = *view;
+            auto eye = followCamera.adjust(glm::vec3(toGLM(view->pos)), glm::quat_cast(toGLM(*view)));
+            adjusted.pos = fromGLM(glm::vec4(eye, view->pos.W));
+            view = &adjusted;
+        }
     }
-    cameraUpdate.thiscall(viewport, view, secondary);
-    if (!field<int>(viewport, 0xc))
-        CaptureViewport(viewport);
+    cameraUpdate.thiscall(viewport, view);
 }
 static void __fastcall releaseViewport(void *viewport, void *) {
     if (mainViewport == viewport)
@@ -350,6 +347,13 @@ class Adapter final : public Game {
     Id user = 0;
 
   public:
+    bool remoteCar(CVehicle *car) const {
+        if (car)
+            for (auto &[id, r] : objects)
+                if (r.car() == car && r.revision && !r.owned && !local.count(id))
+                    return true;
+        return false;
+    }
     CCharacter *player = nullptr;
 #include "PlayerInput.h"
     std::vector<Effect> outgoing;
@@ -561,6 +565,7 @@ class Adapter final : public Game {
             r.eviction = mine;
             if (cmd.action == Enter || cmd.action == Hijack) {
                 r.waitingForDoor = true;
+                r.approachHold = 0;
                 r.grace = cmd.action == Hijack ? 4.f : 3.5f;
             } else if (ch->GetVehicle() == car && !field<uint8_t>(ch, 0x7b2)) {
                 ch->ExitVehicle(cmd.action == Bail      ? 5
@@ -591,8 +596,7 @@ class Adapter final : public Game {
                 if (!p.car && length > .4f && length < 8.f && seatDistance(car, m, cmd.door, here) > 2.25f) {
                     auto direction = gap / length;
                     float step = std::min(length, std::max(0.f, Core::DeltaTime) * 6.f);
-                    r.ped.input.vx = direction.x * 6.f;
-                    r.ped.input.vz = direction.y * 6.f;
+                    r.approach(direction * 6.f);
                     GameCharacter(ch).SetPosition(here.X + direction.x * step, p.y,
                                                   here.Z + direction.y * step);
                     return true;
@@ -600,11 +604,11 @@ class Adapter final : public Game {
                 if (!p.car && seatDistance(car, m, cmd.door, {p.x, p.y, p.z, 1}) > 2.25f) {
                     auto delta = glm::vec2(p.x - r.displayed.x, p.z - r.displayed.z);
                     auto speed = glm::length(delta) / std::max(.001f, Core::DeltaTime);
-                    if (speed > .05f) {
-                        auto v = glm::normalize(delta) * std::min(speed, 6.f);
-                        r.ped.input.vx = v.x;
-                        r.ped.input.vz = v.y;
-                    }
+                    // The owner can be following a scripted path with no
+                    // movement input. Derive the gait from actual travel and
+                    // bridge duplicate poses between network updates.
+                    if (speed > .05f)
+                        r.approach(glm::normalize(delta) * std::min(speed, 6.f));
                     return false;
                 }
                 ch->EnterVehicle(car, cmd.door, (cmd.options & TakeDriverSeat) || cmd.action == Hijack, true);
@@ -687,8 +691,17 @@ class Adapter final : public Game {
                 continue;
             auto &p = r.ped.input;
             if (r.grace > 0) {
-                if (r.waitingForDoor && !r.owned && !p.car && !ch->GetVehicle() && !ch->GetEnteringVehicle())
-                    ch->Walk(Vector4(p.vx, 0, p.vz, 0), false, false);
+                if (r.waitingForDoor && !r.owned && p.health && !p.car && !field<uint8_t>(ch, 0x7b1)) {
+                    if (auto state = onFoot(ch)) {
+                        auto v = r.approachHold > 0 ? r.approachVelocity : glm::vec2{};
+                        ch->Walk(Vector4(v.x, 0, v.y, 0), false, false);
+                        // Start the native skin-specific walk/run blend once
+                        // from idle. Leave its phase and the door animation alone.
+                        if (r.approachHold > 0 && field<int>(state, 8) == 1)
+                            reinterpret_cast<void(__thiscall *)(void *, float, bool)>(0x51305f)(
+                                state, glm::length(v), false);
+                    }
+                }
                 return;
             }
             if (r.owned) {
@@ -839,6 +852,7 @@ class Adapter final : public Game {
         if (!blocked())
             typing.clear();
         for (auto &[id, r] : objects) {
+            r.approachHold = std::max(0.f, r.approachHold - Core::DeltaTime);
             r.grace = std::max(0.f, r.grace - Core::DeltaTime);
             r.reaction = std::max(0.f, r.reaction - Core::DeltaTime);
         }
@@ -1156,12 +1170,73 @@ static void __fastcall visualUpdate(void *mgr, void *, Vector4 start, Vector4 di
     }
     visualShot.thiscall(mgr, start, dir, model, who);
 }
+// SmashDestroy normally discards the output pointer from Physical::Create.
+// Retain that exact allocation before the twenty-slot pool can recycle it.
+static bool __fastcall allocatePiece(void *mgr, void *, void *data, void *pool, void **out) {
+    auto &props = game.props;
+    auto &r = props.resolving;
+    if (CALL_SITE != 0x5328fd || !r.data || out)
+        return createPiece.thiscall<bool>(mgr, data, pool, out);
+    auto key = fragmentKey(r.key, ++r.slot);
+    if (props.restoring) {
+        auto it = props.moving.find(key);
+        if (!props.rebuildingFragments || it == props.moving.end() || !it->second.active || it->second.piece)
+            return false;
+    }
+    void *piece = nullptr;
+    bool ok = createPiece.thiscall<bool>(mgr, data, pool, &piece);
+    if (ok && r.slot <= MaxFragments)
+        props.capture(key, piece, r.data);
+    return ok;
+}
 static void __fastcall resolveImpact(void *mgr, void *, void *data, void *cfg) {
     auto site = CALL_SITE;
+    auto &props = game.props;
+    if (session && session->self && site == 0x533e41 &&
+        props.remotePiece(field<void *>(data, 0x40), session->self)) {
+        // SmashFragment can destroy an existing physical fence again.
+        field<Id>(data, 0x30) = 0;
+        field<uint8_t>(data, 0x38) = 0;
+        return;
+    }
+    PropKey key;
+    if ((site != 0x533a89 && site != 0x533cc4) || !session || !session->self ||
+        (!props.inSmash && !props.restoring) || freePiece.m_Result != InjectionResult::Success ||
+        !props.identify(data, key)) {
+        resolveSmash.thiscall(mgr, data, cfg);
+        return;
+    }
+    if (props.restoring && key != props.current) {
+        // Linked sections have their own network records and restore pass.
+        field<Id>(data, 0x30) = 0;
+        field<uint8_t>(data, 0x38) = 0;
+        return;
+    }
+    auto outer = props.resolving;
+    props.resolving = {data, key};
+    // Quantizing force must not change which side of the shatter threshold won.
+    if (props.restoring && field<void *>(cfg, 0x5c) && field<void *>(cfg, 0x68) &&
+        field<uint8_t>(field<void *>(cfg, 0x5c), 0) == 1) {
+        auto threshold = field<float>(field<void *>(cfg, 0x68), 0);
+        auto &force = field<float>(data, 0x20);
+        if (props.rebuildingFragments)
+            force = std::max(force, threshold + 1.f);
+        else if (props.moving.count(key))
+            force = std::min(force, threshold);
+    }
     resolveSmash.thiscall(mgr, data, cfg);
-    if ((site == 0x533a89 || site == 0x533cc4) && session && session->self &&
-        (game.props.inSmash || game.props.restoring) && freePiece.m_Result == InjectionResult::Success)
-        game.props.capture(data);
+    if (!props.resolving.slot)
+        props.capture(key, field<void *>(data, 0x40), data);
+    props.resolving = outer;
+}
+// Block the transition before the game can create a joint or launch a
+// detached panel. restorePanels applies the owner's visibility and pose.
+static InlineHook changeSection;
+static void *__fastcall sectionUpdate(void *section, void *, int stage, CVehicle *car, void *matrix,
+                                      Id children, void *arg5, void *arg6) {
+    if (stage >= 2 && stage <= 4 && session && game.remoteCar(car))
+        return nullptr;
+    return changeSection.thiscall<void *>(section, stage, car, matrix, children, arg5, arg6);
 }
 static void __fastcall releasePiece(void *piece, void *) {
     renderMatrices.erase(piece);
@@ -1425,10 +1500,12 @@ void InstallHooks() {
     carMatrix = InlineHook::Create(0x58bd75, vehicleMatrix<false>);
     bikeMatrix = InlineHook::Create(0x581710, vehicleMatrix<true>);
     fragmentMatrix = InlineHook::Create(0x535c34, pieceMatrix);
-    cameraUpdate = InlineHook::Create(0x5f07b1, setCamera);
+    cameraUpdate = InlineHook::Create(0x5f0002, setCamera);
     viewportDestroy = InlineHook::Create(0x5f1bff, releaseViewport);
     validWeapon = InlineHook::Create(0x4e8163, hasWeapon);
     visualShot = InlineHook::Create(0x52d091, visualUpdate);
+    changeSection = InlineHook::Create(0x5a6a70, sectionUpdate);
+    createPiece = InlineHook::Create(0x534bab, allocatePiece);
     freePiece = InlineHook::Create(0x538ec1, releasePiece);
     resolveSmash = InlineHook::Create(0x533856, resolveImpact);
     smashStatic = InlineHook::Create(0x533952, staticImpact);

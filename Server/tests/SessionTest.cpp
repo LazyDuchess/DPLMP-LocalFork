@@ -381,6 +381,21 @@ int main(int argc, char **argv) {
             return y.note == "fence barrier" && x.loose.at({7, 14}).pose == falling.pose &&
                    y.loose.at({7, 14}).pose == falling.pose;
         });
+        PropKey fence{7, 15};
+        auto first = fragmentKey(fence, 1), last = fragmentKey(fence, MaxFragments);
+        auto other = falling.pose;
+        other.x += 2;
+        a->breakProp(fence, {}, &falling, false, false, {{1, falling.pose}, {MaxFragments, other}});
+        wait("shattered fence shares one static mask and two distinct bodies", [&] {
+            return y.props[fence] && !y.props.count(first) && !y.props.count(last) && x.loose.count(first) &&
+                   y.loose.count(first) && y.loose.count(last) && y.loose.at(first).owner == a->self &&
+                   y.loose.at(last).pose == other;
+        });
+        auto tipped = falling.pose;
+        tipped.roll += .5f;
+        a->moveProp(first, x.loose.at(first).generation, tipped);
+        wait("moving a fragment preserves its sibling",
+             [&] { return y.loose.at(first).pose == tipped && y.loose.at(last).pose == other; });
         auto moved = a->scene.at(car).pose;
         moved.z = 5;
         moved.health = .6f;
@@ -507,6 +522,11 @@ int main(int argc, char **argv) {
         wait("delete instance returns to default", [&] {
             return x.props[{5, 32}] && x.loose[{7, 14}].pose.x == 4 && a->world == 0 &&
                    a->scene.size() == 3 && a->scene.count(car) && b.scene.count(alice);
+        });
+        wait("returning to a region restores both frozen fragments", [&] {
+            return x.props[fence] && x.loose.count(first) && x.loose.count(last) &&
+                   x.loose.at(first).pose.roll == tipped.roll && x.loose.at(last).pose.x == other.x &&
+                   !x.loose.at(first).pose.vy && !x.loose.at(last).pose.vy;
         });
         wait("own car marker restored after instance change",
              [&] { return x.markers[car] == "circle:BX-9 Racer" && !y.markers.count(car); });

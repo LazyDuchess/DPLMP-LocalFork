@@ -1,6 +1,6 @@
 // Static instances use a shared render/collision disable mask. Resolve the
 // region again on every application, since streaming recycles its storage.
-static InlineHook smashStatic, resolveSmash, freePiece;
+static InlineHook smashStatic, resolveSmash, freePiece, createPiece;
 struct Breakables {
     std::set<PropKey> broken, changed;
     std::map<PropKey, LooseProp> pending;
@@ -14,7 +14,12 @@ struct Breakables {
     };
     std::map<PropKey, ReplicaBody> moving;
     Id lastTick = 0;
-    bool restoring = false, inSmash = false;
+    bool restoring = false, inSmash = false, rebuildingFragments = false;
+    struct Resolution {
+        void *data = nullptr;
+        PropKey key{};
+        Id slot = 0;
+    } resolving;
     std::set<PropKey> explosive;
     // The fragment manager recycles twenty intrusive list nodes. Never
     // assume that an address from an earlier frame still has the same body.
@@ -73,12 +78,12 @@ struct Breakables {
             renderMatrices.insert_or_assign(piece, shown);
     }
     void receive(PropKey key, const LooseProp &next) {
-        if (!broken.count(key))
+        if (!broken.count(staticProp(key)))
             return;
         auto &b = moving[key];
         if (!b.active || b.state.generation != next.generation || b.state.pose.distance2(next.pose) > 100) {
             b.cursor.start(next.pose);
-            b.correct = b.active || !b.piece;
+            b.correct = b.active || !b.piece || next.owner != session->self;
         }
         b.active = true;
         b.state = next;
@@ -90,23 +95,38 @@ struct Breakables {
                 b.retry = GetTickCount() + 1500;
             }
     }
-    void capture(void *data) {
-        auto piece = field<void *>(data, 0x40);
-        auto body = physics(piece);
-        if (!body)
-            return;
-        // Both resolve paths pass the actual instance pointer at +0x44.
-        // A linked secondary panel has a different index from the original.
-        auto key = current;
-        auto r = region(key.first);
+    bool remotePiece(void *piece, Id self) const {
+        for (auto &[key, b] : moving)
+            if (piece && piece == b.piece && b.active && b.state.owner != self)
+                return true;
+        return false;
+    }
+    // Resolve the actual instance, including secondary sections of a fence.
+    bool identify(void *data, PropKey &key) const {
+        auto r = region(current.first);
         auto cfg = r ? field<void *>(r, 4) : nullptr;
         if (!cfg)
-            return;
+            return false;
         auto base = field<uintptr_t>(cfg, 0);
         auto offset = field<uintptr_t>(data, 0x44) - base;
         if (!base || offset % 16 || offset / 16 >= field<uint16_t>(cfg, 0x12) || offset / 16 >= 4096)
+            return false;
+        key = {current.first, Id(offset / 16)};
+        return true;
+    }
+    void capture(PropKey key, void *piece, void *data) {
+        auto body = physics(piece);
+        if (!body)
             return;
-        key.second = Id(offset / 16);
+        if (restoring) {
+            auto it = moving.find(key);
+            // A one-shot burst or a mismatched break variant must never
+            // leave behind a locally simulated body with no network state.
+            if (it == moving.end() || !it->second.active) {
+                discard(piece);
+                return;
+            }
+        }
         auto &b = moving[key];
         if (b.piece != piece && b.piece && restoring)
             discard(b.piece);
@@ -116,11 +136,16 @@ struct Breakables {
             b.state.force = field<float>(data, 0x20);
             b.state.pose = sample(body);
             b.sampled = b.state.pose.valid();
-        } else
+        } else {
             b.correct = true;
+            // The allocation can occur after a sibling's simulation pass.
+            // Pin it before the game can draw or collide with the new piece.
+            placeBody(piece, body, b.state.pose, b.state.owner != session->self);
+        }
     }
     PropKey current{};
-    void restore(PropKey key, ReplicaBody &b, void *r) {
+    void restore(PropKey bodyKey, ReplicaBody &b, void *r) {
+        auto key = staticProp(bodyKey);
         auto cfg = field<void *>(r, 4);
         auto mgr = *reinterpret_cast<void **>(0x70c67c);
         if (!cfg || !mgr || !field<void *>(cfg, 0) || key.second >= field<uint16_t>(cfg, 0x12))
@@ -139,11 +164,13 @@ struct Breakables {
         field<void *>(data, 0x3c) = r;
         field<Id>(data, 0x40) = key.second;
         current = key;
+        rebuildingFragments = fragmentSlot(bodyKey) != 0;
         restoring = true;
         set(key, false);
         smashStatic.thiscall(mgr, data);
         set(key, true);
         restoring = false;
+        rebuildingFragments = false;
         b.correct = true;
         b.retry = GetTickCount() + 1500;
     }
@@ -224,9 +251,12 @@ struct Breakables {
             broken.insert(key);
             changed.insert(key);
         } else {
-            if (moving.count(key)) {
-                discard(moving.at(key).piece);
-                moving.erase(key);
+            for (Id slot = 0; slot <= MaxFragments; ++slot) {
+                auto it = moving.find(fragmentKey(key, slot));
+                if (it != moving.end()) {
+                    discard(it->second.piece);
+                    moving.erase(it);
+                }
             }
             broken.erase(key);
             changed.erase(key);
@@ -277,7 +307,7 @@ struct Breakables {
             LooseProp *state = nullptr;
             if (found != moving.end()) {
                 auto &b = found->second;
-                if (b.sampled)
+                if (b.sampled && b.state.pose.distance2(it->second.pose) <= 400)
                     state = &b.state;
                 if (auto body = physics(b.piece)) {
                     auto latest = sample(body);
@@ -288,8 +318,24 @@ struct Breakables {
                 }
             }
             auto &impact = it->second;
+            Fragments pieces;
+            if (!state) {
+                for (Id slot = 1; slot <= MaxFragments; ++slot) {
+                    auto part = moving.find(fragmentKey(it->first, slot));
+                    if (part == moving.end() || !part->second.sampled)
+                        continue;
+                    auto pose = part->second.state.pose;
+                    if (auto body = physics(part->second.piece)) {
+                        auto latest = sample(body);
+                        if (latest.valid() && latest.distance2(impact.pose) <= 400)
+                            pose = latest;
+                    }
+                    if (pose.distance2(impact.pose) <= 400)
+                        pieces.emplace(slot, pose);
+                }
+            }
             s.breakProp(it->first, impact.pose, state ? state : &impact, explosive.erase(it->first) != 0,
-                        !state);
+                        !state && pieces.empty(), pieces);
             pending.erase(it);
         }
     }

@@ -11,7 +11,7 @@
 
 namespace mp {
 using Id = uint32_t;
-constexpr Id Protocol = 0x44504c08, ScriptLimit = 65536, PayloadLimit = 4096;
+constexpr Id Protocol = 0x44504c09, ScriptLimit = 65536, PayloadLimit = 4096;
 constexpr Id Then = 1978, Now = 2006;
 constexpr int levelForEra(Id era) { return era == Then ? 7 : 24; }
 enum Message : Id {
@@ -107,6 +107,15 @@ struct Entity {
     }
 };
 using PropKey = std::pair<Id, Id>;
+// The low twelve bits address the region's static mask. Slot zero is the
+// original body. Number the other physical pieces by their creation order.
+constexpr Id MaxFragments = 20;
+inline PropKey staticProp(PropKey key) { return {key.first, key.second & 4095}; }
+inline PropKey fragmentKey(PropKey key, Id slot) {
+    return {key.first, staticProp(key).second | (slot << 12)};
+}
+inline Id fragmentSlot(PropKey key) { return key.second >> 12; }
+using Fragments = std::map<Id, Pose>;
 // Physical scenery uses the static region/index for identity. aimXYZ holds
 // angular velocity here. No native pointers or physics handles cross the wire.
 struct LooseProp {

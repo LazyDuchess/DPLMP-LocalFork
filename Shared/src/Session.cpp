@@ -238,7 +238,7 @@ void Session::receive(Packet &p) {
         state.owner = p.get();
         state.generation = p.get();
         state.force = float(p.get()) / 100.f;
-        p.require(key.second < 4096 && state.force <= 100000);
+        p.require(fragmentSlot(key) <= MaxFragments && state.force <= 100000);
         state.pose = p.rigid();
         game.propMotion(key, state);
     } else if (type == Playback) {
@@ -269,19 +269,33 @@ bool Session::requestEntry(Id car, Id seat, Id door, Id options) {
     Packet(Entry).put(world).put(car).put(seat).put(door).put(options).send(server);
     return true;
 }
-void Session::breakProp(PropKey key, const Pose &pos, const LooseProp *body, bool explosive, bool transient) {
+void Session::breakProp(PropKey key, const Pose &pos, const LooseProp *body, bool explosive, bool transient,
+                        const Fragments &pieces) {
     if (!self || !server || key.second >= 4096 || !pos.valid())
         return;
     Packet p(Scenery);
-    p.put(world).put(key.first).put(key.second).point(pos).put(Id(explosive) | (Id(transient) << 1));
-    if (body && body->pose.valid() && std::isfinite(body->force))
+    p.put(world)
+        .put(key.first)
+        .put(key.second)
+        .point(pos)
+        .put(Id(explosive) | (pieces.empty() ? Id(transient) << 1 : 4));
+    if (!pieces.empty()) {
+        if (!body || !std::isfinite(body->force) || pieces.size() > MaxFragments)
+            return;
+        p.put(Id(std::clamp(body->force * 100.f, 1.f, 10000000.f))).put(Id(pieces.size()));
+        for (auto &[slot, pose] : pieces) {
+            if (!slot || slot > MaxFragments || !pose.valid() || pose.distance2(pos) > 400)
+                return;
+            p.put(slot).rigid(pose);
+        }
+    } else if (body && body->pose.valid() && std::isfinite(body->force))
         p.put(Id(std::clamp(body->force * 100.f, 1.f, 10000000.f))).rigid(body->pose);
     else
         p.put(0);
     p.send(server);
 }
 void Session::moveProp(PropKey key, Id generation, const Pose &pose) {
-    if (self && server && key.second < 4096 && pose.valid())
+    if (self && server && fragmentSlot(key) <= MaxFragments && pose.valid())
         Packet(PropMotion).put(world).put(key.first).put(key.second).put(generation).rigid(pose).send(server);
 }
 void Session::emit(const Effect &e) {
