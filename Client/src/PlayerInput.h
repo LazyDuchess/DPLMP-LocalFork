@@ -73,7 +73,7 @@ void driveSeat(Id car, Id door, Id options) override {
     }
     rideCar = 0;
     approved = true;
-    player->EnterVehicle(v, door, options & TakeDriverSeat, options & CommitEntry);
+    player->EnterVehicle(v, door, options & TakeDriverSeat, true);
     approved = false;
 }
 static bool hasSeat(CVehicle *v, Id door) {

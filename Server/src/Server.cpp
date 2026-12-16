@@ -485,6 +485,7 @@ void Server::receive(Connection &c, Packet &p) {
                 // A passenger commits the selected seat without sliding to the wheel.
                 ride.options = CommitEntry;
             } else if (enter && driverGrant && c.entryCar == ride.car) {
+                ride.options |= CommitEntry;
                 bool hijacking = ride.action == Hijack;
                 ride.action = Enter;
                 if (ride.door == 0 || (ride.door == 1 && (ride.options & 1 || hijacking || !pose.car)))
@@ -709,7 +710,7 @@ void Server::entry(Connection &c, Packet &p) {
     c.entryCar = car;
     c.entrySeat = seat;
     c.entryTick = tick;
-    Packet(Entry).put(car).put(door).put(seat ? PassengerApproval : options).send(c.peer);
+    Packet(Entry).put(car).put(door).put(seat ? PassengerApproval : (options | CommitEntry)).send(c.peer);
 }
 void Server::blast(Id world, Id source, const Pose &center) {
     // Snapshot victims before invoking packages. Damage may destroy entities.

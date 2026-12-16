@@ -46,7 +46,7 @@ static void readPanels(CVehicle *car, Pose &p) {
             panel.crush = weight(field<float>(section, 4));
             panel.bend = weight(field<float>(section, 8));
             panel.material = uint8_t(section[0x30]) & 3;
-            panel.detached = field<int16_t>(section, 0xc) == 4 || (section[0x10] & 1);
+            panel.detached = field<int16_t>(section, 0xc) >= 4;
         }
         if (!panel.transformed && !panel.crush && !panel.bend && !panel.material && !panel.detached)
             continue;
@@ -65,7 +65,7 @@ static void readPanels(CVehicle *car, Pose &p) {
         p.panels.emplace(i, panel);
     }
 }
-static void restorePanels(CVehicle *car, const Pose &p, Panels &previous) {
+static void restorePanels(CVehicle *car, const Pose &p) {
     auto &next = p.panels;
     auto sections = field<char *>(car, 0x10c);
     if (!sections && !next.empty()) {
@@ -85,13 +85,17 @@ static void restorePanels(CVehicle *car, const Pose &p, Panels &previous) {
             field<float>(section, 4) = panel.crush / 255.f;
             field<float>(section, 8) = panel.bend / 255.f;
             section[0x30] = panel.material;
-            // Never fabricate a physics joint or copy its pointer from a peer.
+            // Native rendering skips stages >= 4 (0x5ac29a). A local
+            // collision may have advanced the stage even on an unchanged
+            // network snapshot. Restore visibility independently of morphs.
+            auto &stage = field<int16_t>(section, 0xc);
+            if (panel.detached)
+                stage = 4;
+            else if (stage >= 4)
+                stage = panel.crush || panel.bend ? 1 : 0;
             section[0x10] = (section[0x10] & ~1) | int(panel.detached);
         }
         if (!panel.transformed && (!parts || parts[i * 0xa0 + 0x90]))
-            continue;
-        if (panel.transformed && !panel.worldSpace && previous.count(i) && previous.at(i) == panel && parts &&
-            !parts[i * 0xa0 + 0x90])
             continue;
         alignas(16) Matrix m({1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1});
         if (panel.transformed) {
@@ -104,7 +108,6 @@ static void restorePanels(CVehicle *car, const Pose &p, Panels &previous) {
         using Restore = void(__thiscall *)(CVehicle *, int, Matrix *, bool, bool);
         reinterpret_cast<Restore>(0x5a486f)(car, i, &m, panel.worldSpace, !panel.transformed);
     }
-    previous = next;
 }
 // The retail on-foot state machine stores CharacterData and CCharacter
 // as its first two members. Never drive it during a vehicle transition.

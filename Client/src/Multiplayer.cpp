@@ -60,11 +60,11 @@ struct Replica {
     CHandling *controller = nullptr;
     CCharacter *character = nullptr;
     Pose displayed;
-    Panels panels;
     bool owned = false, isPlayer = false;
     Id rideSerial = 0, impactSerial = 0;
     float grace = 0, reaction = 0;
     bool eviction = false;
+    bool waitingForDoor = false;
     AutoPtr<CCharacter, int> actor{};
     std::shared_ptr<VehicleSpawnRequest> vehicle;
     Id model = 0, revision = 0, grant = 0;
@@ -229,20 +229,21 @@ static InlineHook createGrenade, createRocket, stepGrenade, stepRocket;
 static InlineHook crashCamera;
 static InlineHook cameraUpdate, viewportDestroy, validWeapon, visualShot;
 // The viewport takes a world orientation followed by the eye position.
-// Keep native rotation and collision decisions. Filter only small changes
-// in the vehicle's camera-space offset, never the world-space camera path.
+// Keep the car at the same camera-space position during travel. Smoothing
+// toward every native eye sample also tracks persistent physics drift.
 struct PassengerCamera {
     Id car = 0;
-    glm::vec3 anchor{}, offset{};
-    float elapsed = 0;
-    bool ready = false;
+    glm::vec3 anchor{}, offset{}, previous{};
+    float elapsed = 0, settling = 0;
+    bool ready = false, moving = false;
 
-    void follow(Id id, glm::vec3 position, float dt) {
+    void follow(Id id, glm::vec3 position, float dt, float speed) {
         if (car != id || glm::distance(anchor, position) > 10.f || elapsed + dt > .15f)
-            ready = false;
+            ready = moving = false;
         elapsed = car == id ? elapsed + dt : dt;
         car = id;
         anchor = position;
+        moving = speed > (moving ? .4f : 1.f);
     }
 
     glm::vec3 adjust(glm::vec3 eye, glm::quat orientation) {
@@ -253,20 +254,28 @@ struct PassengerCamera {
             ready = false;
             return eye;
         }
-        // Snap on camera cuts, abrupt wall avoidance or a new seat.
-        if (!ready || glm::distance(relative, offset) > 1.5f) {
+        // Compare cuts against the last native sample, not the locked
+        // offset. Let the game pull in quickly if an obstacle gets close.
+        bool cut = glm::distance(relative, previous) > 2.5f || distance < glm::length(offset) - 1.8f;
+        previous = relative;
+        if (!ready || cut) {
             offset = relative;
             ready = true;
-            elapsed = 0;
-            return eye;
+            settling = moving ? .25f : 0.f;
+        } else if (!moving || settling > 0.f) {
+            settling = moving ? std::max(0.f, settling - elapsed) : 0.f;
+            offset = glm::mix(offset, relative, 1.f - std::exp(-12.f * elapsed));
+        } else {
+            // Keep vertical suspension travel and limit correction on
+            // long zooms. Native rotation still handles looking around.
+            offset.y = glm::mix(offset.y, relative.y, 1.f - std::exp(-8.f * elapsed));
+            auto delta = offset - relative;
+            auto length = glm::length(delta);
+            if (length > 2.f)
+                offset = relative + delta * (2.f / length);
         }
-        offset = glm::mix(offset, relative, 1.f - std::exp(-20.f * elapsed));
         elapsed = 0;
-        auto correction = offset - relative;
-        float length = glm::length(correction);
-        if (length > .6f)
-            correction *= .6f / length;
-        return eye + rotation * correction;
+        return anchor + rotation * offset;
     }
 };
 static PassengerCamera followCamera;
@@ -275,8 +284,7 @@ struct CameraView {
 };
 static void __fastcall setCamera(void *viewport, void *, void *view, void *secondary) {
     alignas(16) CameraView adjusted;
-    if (followCamera.car && view && !field<int>(viewport, 0xc) &&
-        field<uintptr_t>(viewport, 0) == 0x655910) {
+    if (followCamera.car && view && !field<int>(viewport, 0xc) && field<uintptr_t>(viewport, 0) == 0x655910) {
         adjusted = *static_cast<CameraView *>(view);
         auto &q = adjusted.rotation;
         auto eye = followCamera.adjust(glm::vec3(toGLM(adjusted.eye)), {q.W, q.X, q.Y, q.Z});
@@ -504,6 +512,7 @@ class Adapter final : public Game {
         if (!r.revision || !p.health || !cmd.serial) {
             r.rideSerial = cmd.serial;
             r.grace = 0;
+            r.waitingForDoor = false;
             return false;
         }
         if (r.rideSerial != cmd.serial) {
@@ -512,14 +521,12 @@ class Adapter final : public Game {
             if (!car)
                 return false;
             r.rideSerial = cmd.serial;
+            r.waitingForDoor = false;
             if (mine && cmd.action != Evicted)
                 return false;
             r.eviction = mine;
             if (cmd.action == Enter || cmd.action == Hijack) {
-                if (handling(car) && hasSeat(car, cmd.door) && !ch->GetVehicle() &&
-                    ch->GetEnteringVehicle() != car)
-                    ch->EnterVehicle(car, cmd.door, (cmd.options & TakeDriverSeat) || cmd.action == Hijack,
-                                     cmd.options & CommitEntry);
+                r.waitingForDoor = true;
                 r.grace = cmd.action == Hijack ? 4.f : 3.5f;
             } else if (ch->GetVehicle() == car) {
                 ch->ExitVehicle(cmd.action == Bail      ? 5
@@ -529,6 +536,20 @@ class Adapter final : public Game {
                 r.grace = cmd.action == Bail ? 1.4f : 2.f;
             }
         }
+        // An entry can arrive before the handling body or a usable door
+        // exists. Retry until accepted, then leave the native transition alone.
+        if (r.waitingForDoor && r.grace > 0) {
+            auto it = objects.find(cmd.car);
+            auto car = it == objects.end() ? nullptr : it->second.car();
+            if (car && handling(car) && !ch->GetVehicle() && !ch->GetEnteringVehicle() &&
+                !field<uint8_t>(ch, 0x7b1) && hasSeat(car, cmd.door))
+                ch->EnterVehicle(car, cmd.door, (cmd.options & TakeDriverSeat) || cmd.action == Hijack, true);
+            if (ch->GetVehicle() || ch->GetEnteringVehicle() || field<uint8_t>(ch, 0x7b1))
+                r.waitingForDoor = false;
+        }
+        if ((cmd.action == Enter || cmd.action == Hijack) &&
+            (ch->GetEnteringVehicle() || field<uint8_t>(ch, 0x7b1)))
+            return true;
         if (cmd.action == Enter && p.car && ch->GetVehicle() && !ch->GetEnteringVehicle())
             r.grace = 0;
         return r.grace > 0;
@@ -590,6 +611,8 @@ class Adapter final : public Game {
             if (r.owned) {
                 r.ped.capture(ch);
             } else {
+                if (ch->GetEnteringVehicle() || field<uint8_t>(ch, 0x7b1))
+                    return;
                 auto victim = objects.find(p.target);
                 r.ped.play(ch, victim == objects.end() ? nullptr : victim->second.character);
             }
@@ -684,11 +707,13 @@ class Adapter final : public Game {
         if (player && session->scene.count(user)) {
             auto &p = session->scene.at(user).pose;
             auto it = objects.find(p.car);
-            if (p.health && p.seat && it != objects.end() && !it->second.owned &&
-                it->second.car() && player->GetVehicle() == it->second.car()) {
+            if (p.health && p.seat && it != objects.end() && !it->second.owned && it->second.car() &&
+                player->GetVehicle() == it->second.car()) {
                 auto m = renderMatrices.find(it->second.controller);
                 if (m != renderMatrices.end()) {
-                    followCamera.follow(p.car, glm::vec3(toGLM(m->second.pos)), dt);
+                    auto &pose = it->second.displayed;
+                    followCamera.follow(p.car, glm::vec3(toGLM(m->second.pos)), dt,
+                                        std::hypot(pose.vx, pose.vz));
                     return;
                 }
             }
@@ -774,7 +799,7 @@ class Adapter final : public Game {
                 place(r.car(), r.controller, p, !r.owned);
                 if (r.controller && !r.owned && e.owner)
                     drive(r.controller, p);
-                restorePanels(r.car(), p, r.panels);
+                restorePanels(r.car(), p);
                 if ((p.buttons & VehicleExploded || p.health == 0) && !field<uint8_t>(r.car(), 0x45c) &&
                     r.revision != e.revision)
                     r.car()->Explode();
@@ -818,6 +843,7 @@ class Adapter final : public Game {
                 r.ped.input = p;
         }
         GameCharacter actor(ch);
+        bool respawn = r.revision && !r.displayed.health && p.health;
         bool hit = r.revision && r.impactSerial != e.impact;
         if (hit)
             impact(r, ch, e);
@@ -837,8 +863,10 @@ class Adapter final : public Game {
                 if (p.seat || !driver || driver == ch || !isPlayer(driver))
                     ch->TeleportToVehicle(car, p.seat, false);
             }
-            if (p.health > 0 && (!r.revision || ch->GetHealth() <= 0 || ch->GetDeadState() == 3)) {
+            if (p.health > 0 && (respawn || !r.revision || ch->GetHealth() <= 0 || ch->GetDeadState() == 3)) {
                 actor.Revive();
+                r.ped.input.vx = r.ped.input.vy = r.ped.input.vz = 0;
+                r.ped.lastFall = Grounded;
                 r.reaction = r.grace = 0;
                 if (mine) {
                     approaching = false;
@@ -892,7 +920,6 @@ class Adapter final : public Game {
             if (field<uint8_t>(r.car(), 0x45c))
                 p.buttons |= VehicleExploded;
             readPanels(r.car(), p);
-            r.panels = p.panels;
             return true;
         }
         if (r.eviction)
@@ -1088,7 +1115,7 @@ static void __fastcall enterUpdate(CCharacter *ch, void *, CVehicle *car, int do
         return;
     bool pending = field<uint8_t>(ch, 0x7b1);
     enterVehicle.thiscall(ch, car, door, hijack, flag);
-    if (!pending && field<uint8_t>(ch, 0x7b1))
+    if (!pending && (field<uint8_t>(ch, 0x7b1) || ch->GetEnteringVehicle() == car))
         game.captureRide(ch, car, hijack ? Hijack : Enter, door, Id(hijack) | (Id(flag) << 1));
 }
 static void __fastcall exitUpdate(CCharacter *ch, void *, int reason, bool first, bool second) {

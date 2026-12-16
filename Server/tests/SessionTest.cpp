@@ -18,11 +18,14 @@ struct Mock : Game {
         if (key == PropKey{5, 34} && impact.force == 40 && impact.pose.vx == 5)
             ++bursts;
     }
-    Id entry = 0;
+    Id entry = 0, entryFlags = 0;
     std::map<PropKey, bool> props;
     std::map<PropKey, LooseProp> loose;
     void propMotion(PropKey k, const LooseProp &p) override { loose[k] = p; }
-    void driveSeat(Id id, Id, Id) override { entry = id; }
+    void driveSeat(Id id, Id, Id flags) override {
+        entry = id;
+        entryFlags = flags;
+    }
     void scenery(PropKey key, bool value) override { props[key] = value; }
     int times = 0, resets = 0, key = 0;
     std::map<Id, Pose> changes;
@@ -297,8 +300,15 @@ int main(int argc, char **argv) {
         // Exercise both joining an occupied car and boarding before the driver.
         auto drive = [&] {
             a->requestEntry(car, 0, 0, 0);
-            wait("driver approval", [&] { return x.entry == car; });
+            wait("driver approval commits seat",
+                 [&] { return x.entry == car && x.entryFlags == CommitEntry; });
             auto driver = a->scene.at(alice).pose;
+            driver.ride = {1, car, Enter, 0, 0};
+            x.changes[alice] = driver;
+            wait("observer sees driver entry before seating", [&] {
+                auto &p = b.scene.at(alice).pose;
+                return !p.car && p.ride.action == Enter && p.ride.options == CommitEntry;
+            });
             driver.car = car;
             x.changes[alice] = driver;
             wait("driver priority",
@@ -400,6 +410,10 @@ int main(int argc, char **argv) {
         moved.panels.erase(7);
         x.changes[car] = moved;
         wait("panel detached and other section restored", [&] { return b.scene.at(car).pose == moved; });
+        x.changes.clear();
+        moved.panels[2].detached = false;
+        x.changes[car] = moved;
+        wait("owner restores attached deformed panel", [&] { return b.scene.at(car).pose == moved; });
         x.changes.clear();
         auto leave = b.scene.at(bob).pose;
         leave.z = moved.z; // passenger exits next to the moved car

@@ -20,9 +20,15 @@ static CCharacter* GetPlayerCharacter() {
 
 void GameCharacter::Revive() {
 	m_Handle->SetHealth(1.0f);
-	m_Handle->ForceIdleMode();
 	m_Handle->SetDeadState(0);
-	*m_Handle->GetVelocity() = Vector4(0, 0, 0, 0);
+	// Walk clears requested movement. Reset the separate displacement and
+	// accumulated velocity vectors as in the PC reset path at 0x4ecfea.
+	m_Handle->Walk(Vector4{}, false, false);
+	auto data = reinterpret_cast<char*>(m_Handle);
+	for (int offset : {0x494, 0x504, 0x514, 0x524})
+		*reinterpret_cast<Vector4*>(data + offset) = Vector4{};
+	*reinterpret_cast<float*>(data + 0x654) = 0.f;
+	m_Handle->ForceIdleMode();
 
 	CCharacter* player = GetPlayerCharacter();
 
@@ -73,6 +79,12 @@ void GameCharacter::SwapSkin(int animations, int skin, bool variant) {
 	Core::ResourceMgr->Acquire(SpooledPackageType::Characters, skin);
 	Core::ResourceMgr->Release(SpooledPackageType::Characters, m_Handle->GetModel());
 	m_Handle->SwapSkin(animations, int(variant));
+	// SwapSkin changes the animation tables but leaves the active clip
+	// bound. Reselect idle only for a standing, on-foot character.
+	auto data = reinterpret_cast<char*>(m_Handle);
+	if (!m_Handle->GetVehicle() && !m_Handle->GetEnteringVehicle() && !m_Handle->GetDeadState() &&
+		*reinterpret_cast<int*>(data + 0x670) == 1 && *reinterpret_cast<int*>(data + 0x198) == 1)
+		m_Handle->ForceIdleMode();
 	CCharacter* player = GetPlayerCharacter();
 	if (m_Handle == player)
 		CCharacterCategoryManager::GetInstance()->SetPlayerAvatar(skin);
