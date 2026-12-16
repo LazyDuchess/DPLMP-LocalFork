@@ -10,6 +10,7 @@ void PassengerInput(bool active);
 void InstallHooks();
 void Start();
 void CaptureViewport(void *);
+void FinishRender();
 void Update(CCharacter *, float);
 void Stop();
 } // namespace Multiplayer

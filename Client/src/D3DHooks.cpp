@@ -1,4 +1,5 @@
 #include "D3DHooks.h"
+#include "Multiplayer.h"
 #include "d3d9.h"
 #include "scan.h"
 #include "xxhash.h"
@@ -146,6 +147,7 @@ namespace D3DHooks {
         if (device == gameDevice) {
             ExtractMode = false;
             DrawOverlay(device);
+            Multiplayer::FinishRender();
             if (positionPending) {
                 positionPending = false;
                 PositionWindow();

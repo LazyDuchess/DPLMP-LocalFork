@@ -372,7 +372,15 @@ int main(int argc, char **argv) {
         a->moveProp({7, 14}, x.loose.at({7, 14}).generation, falling.pose);
         wait("prop rotation, translation and velocity",
              [&] { return y.loose.at({7, 14}).pose == falling.pose; });
-        b.moveProp({7, 14}, 1, {});
+        auto launched = falling.pose;
+        launched.y = 15;
+        launched.vy = 80;
+        b.moveProp({7, 14}, y.loose.at({7, 14}).generation, launched);
+        b.send("probe", "echo", "fence barrier");
+        wait("passenger cannot launch driver-owned fence", [&] {
+            return y.note == "fence barrier" && x.loose.at({7, 14}).pose == falling.pose &&
+                   y.loose.at({7, 14}).pose == falling.pose;
+        });
         auto moved = a->scene.at(car).pose;
         moved.z = 5;
         moved.health = .6f;
@@ -437,14 +445,20 @@ int main(int argc, char **argv) {
         y.changes[bob] = leave;
         wait("intermediate shotgun seat",
              [&] { return a->scene.at(bob).pose.seat == 1 && a->scene.at(car).owner == alice; });
+        const auto beforeEviction = a->scene.at(alice).pose;
         leave.seat = 0;
         y.changes[bob] = leave;
         wait("driver displaced", [&] {
             auto &p = a->scene.at(alice).pose;
-            return !p.car && p.ride.action == Evicted && a->scene.at(car).owner == bob &&
-                   b.scene.at(car).owner == bob;
+            return !p.car && p.ride.action == Evicted && p.distance2(beforeEviction) == 0 &&
+                   a->scene.at(car).owner == bob && b.scene.at(car).owner == bob;
         });
         y.changes.clear();
+        auto exitPose = a->scene.at(alice).pose;
+        exitPose.x += 1.5f;
+        x.changes[alice] = exitPose;
+        wait("native carjack exit endpoint accepted", [&] { return b.scene.at(alice).pose.x == exitPose.x; });
+        x.changes.clear();
         a->send("probe", "origin", "");
         wait("pedestrian at origin", [&] { return b.scene.at(alice).pose.z == 0; });
         auto crossing = moved;

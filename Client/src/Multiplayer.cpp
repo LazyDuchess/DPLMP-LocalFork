@@ -150,6 +150,25 @@ static void *body(CHandling *h) {
 // this would interpolate a second time and include local collision drift.
 // Keep the exact network matrix for camera, rider and body queries alike.
 static std::map<void *, Matrix> renderMatrices;
+// The game may advance simulation between camera setup and drawing the
+// chassis. Both passes use the first passenger transform of this presentation.
+struct PassengerFrame {
+    CHandling *target = nullptr;
+    Matrix matrix;
+    bool latched = false;
+
+    const Matrix &use(CHandling *h, const Matrix &current) {
+        if (h != target || !target)
+            return current;
+        if (!latched) {
+            matrix = current;
+            latched = true;
+        }
+        return matrix;
+    }
+};
+static PassengerFrame passengerFrame;
+void FinishRender() { passengerFrame.latched = false; }
 static InlineHook carMatrix, bikeMatrix, carPose, bikePose, fragmentMatrix;
 static InlineHook carInput, bikeInput;
 static bool canRide(CVehicle *v) {
@@ -169,7 +188,7 @@ template <bool bike> static Matrix *__fastcall vehiclePose(CHandling *h, void *,
 template <bool bike> static Matrix *__fastcall vehicleMatrix(CHandling *h, void *, Matrix *out, float alpha) {
     auto i = renderMatrices.find(h);
     if (i != renderMatrices.end()) {
-        *out = i->second;
+        *out = passengerFrame.use(h, i->second);
         return out;
     }
     return (bike ? bikeMatrix : carMatrix).thiscall<Matrix *>(h, out, alpha);
@@ -182,6 +201,13 @@ static Matrix *__fastcall pieceMatrix(Matrix *out, Matrix *previous, Matrix *cur
     }
     return fragmentMatrix.fastcall<Matrix *>(out, previous, current, alpha);
 }
+// Both handling and fragment renderers must see the buffered pose even
+// when the physics world defers a transform or advances another substep.
+static Matrix networkMatrix(const Pose &p) {
+    auto m = glm::mat4_cast(glm::quat(glm::vec3(p.pitch, p.yaw, p.roll)));
+    m[3] = glm::vec4(p.x, p.y, p.z, 1);
+    return fromGLM(m);
+}
 static void place(CVehicle *car, CHandling *h, const Pose &p, bool remote) {
     auto physics = body(h);
     if (!physics)
@@ -193,7 +219,7 @@ static void place(CVehicle *car, CHandling *h, const Pose &p, bool remote) {
     auto teleport = field<uintptr_t>(h, 0) == 0x652780 ? 0x58ad5d : 0x58f7d4;
     reinterpret_cast<Teleport>(teleport)(h, {p.x, p.y, p.z, 1}, {q.x, q.y, q.z, q.w}, {p.vx, p.vy, p.vz, 0});
     if (remote)
-        renderMatrices.insert_or_assign(h, field<Matrix>(physics, 0x10));
+        renderMatrices.insert_or_assign(h, networkMatrix(p));
     // QueryVehicleDamageInternal sums the two damage accumulators.
     auto dmg = reinterpret_cast<float *>(reinterpret_cast<char *>(car) + 0x574);
     dmg[0] = 1 - p.health;
@@ -284,7 +310,14 @@ struct CameraView {
 };
 static void __fastcall setCamera(void *viewport, void *, void *view, void *secondary) {
     alignas(16) CameraView adjusted;
-    if (followCamera.car && view && !field<int>(viewport, 0xc) && field<uintptr_t>(viewport, 0) == 0x655910) {
+    auto target = renderMatrices.find(passengerFrame.target);
+    // The map also sets up a viewport. It must not reset the chase
+    // camera's offset, even if its eye is far from the car.
+    auto site = CALL_SITE;
+    if (followCamera.car && target != renderMatrices.end() && view && site != 0x4b9dba && site != 0x4b9e7b &&
+        !field<int>(viewport, 0xc) && field<uintptr_t>(viewport, 0) == 0x655910) {
+        const auto &shown = passengerFrame.use(passengerFrame.target, target->second);
+        followCamera.anchor = glm::vec3(toGLM(shown.pos));
         adjusted = *static_cast<CameraView *>(view);
         auto &q = adjusted.rotation;
         auto eye = followCamera.adjust(glm::vec3(toGLM(adjusted.eye)), {q.W, q.X, q.Y, q.Z});
@@ -513,6 +546,7 @@ class Adapter final : public Game {
             r.rideSerial = cmd.serial;
             r.grace = 0;
             r.waitingForDoor = false;
+            r.eviction = false;
             return false;
         }
         if (r.rideSerial != cmd.serial) {
@@ -528,7 +562,7 @@ class Adapter final : public Game {
             if (cmd.action == Enter || cmd.action == Hijack) {
                 r.waitingForDoor = true;
                 r.grace = cmd.action == Hijack ? 4.f : 3.5f;
-            } else if (ch->GetVehicle() == car) {
+            } else if (ch->GetVehicle() == car && !field<uint8_t>(ch, 0x7b2)) {
                 ch->ExitVehicle(cmd.action == Bail      ? 5
                                 : cmd.action == Evicted ? 1
                                                         : 0,
@@ -542,17 +576,61 @@ class Adapter final : public Game {
             auto it = objects.find(cmd.car);
             auto car = it == objects.end() ? nullptr : it->second.car();
             if (car && handling(car) && !ch->GetVehicle() && !ch->GetEnteringVehicle() &&
-                !field<uint8_t>(ch, 0x7b1) && hasSeat(car, cmd.door))
+                !field<uint8_t>(ch, 0x7b1) && hasSeat(car, cmd.door)) {
+                // The native NPC entry skips the player's run-up. Follow
+                // the owner's route until the selected door is in reach.
+                auto h = handling(car);
+                alignas(16) Matrix m;
+                auto table = field<uintptr_t *>(h, 0);
+                reinterpret_cast<Matrix *(__thiscall *)(CHandling *, Matrix *)>(table[2])(h, &m);
+                // A delayed packet may already put the owner at the door.
+                // Bound catch-up speed so that gap still plays as a run.
+                auto here = ch->GetMatrix()->pos;
+                auto gap = glm::vec2(p.x - here.X, p.z - here.Z);
+                float length = glm::length(gap);
+                if (!p.car && length > .4f && length < 8.f && seatDistance(car, m, cmd.door, here) > 2.25f) {
+                    auto direction = gap / length;
+                    float step = std::min(length, std::max(0.f, Core::DeltaTime) * 6.f);
+                    r.ped.input.vx = direction.x * 6.f;
+                    r.ped.input.vz = direction.y * 6.f;
+                    GameCharacter(ch).SetPosition(here.X + direction.x * step, p.y,
+                                                  here.Z + direction.y * step);
+                    return true;
+                }
+                if (!p.car && seatDistance(car, m, cmd.door, {p.x, p.y, p.z, 1}) > 2.25f) {
+                    auto delta = glm::vec2(p.x - r.displayed.x, p.z - r.displayed.z);
+                    auto speed = glm::length(delta) / std::max(.001f, Core::DeltaTime);
+                    if (speed > .05f) {
+                        auto v = glm::normalize(delta) * std::min(speed, 6.f);
+                        r.ped.input.vx = v.x;
+                        r.ped.input.vz = v.y;
+                    }
+                    return false;
+                }
                 ch->EnterVehicle(car, cmd.door, (cmd.options & TakeDriverSeat) || cmd.action == Hijack, true);
+            }
             if (ch->GetVehicle() || ch->GetEnteringVehicle() || field<uint8_t>(ch, 0x7b1))
                 r.waitingForDoor = false;
         }
         if ((cmd.action == Enter || cmd.action == Hijack) &&
             (ch->GetEnteringVehicle() || field<uint8_t>(ch, 0x7b1)))
             return true;
+        if (cmd.action == Evicted) {
+            if (field<uint8_t>(ch, 0x7b2))
+                return true;
+            if (mine && !ch->GetVehicle())
+                r.grace = 0;
+        }
         if (cmd.action == Enter && p.car && ch->GetVehicle() && !ch->GetEnteringVehicle())
             r.grace = 0;
         return r.grace > 0;
+    }
+    bool takingOver(Id car) const {
+        for (auto &[id, r] : objects)
+            if (r.character && r.displayed.ride.car == car && r.displayed.ride.action == Hijack &&
+                (r.grace > 0 || r.character->GetEnteringVehicle()))
+                return true;
+        return false;
     }
     void impact(Replica &r, CCharacter *ch, const Entity &e) {
         auto src = objects.find(e.source);
@@ -605,9 +683,14 @@ class Adapter final : public Game {
     }
     void step(CCharacter *ch) {
         for (auto &[id, r] : objects) {
-            if (r.character != ch || !r.ped.active || r.grace > 0 || r.reaction > 0)
+            if (r.character != ch || !r.ped.active || r.reaction > 0)
                 continue;
             auto &p = r.ped.input;
+            if (r.grace > 0) {
+                if (r.waitingForDoor && !r.owned && !p.car && !ch->GetVehicle() && !ch->GetEnteringVehicle())
+                    ch->Walk(Vector4(p.vx, 0, p.vz, 0), false, false);
+                return;
+            }
             if (r.owned) {
                 r.ped.capture(ch);
             } else {
@@ -679,6 +762,8 @@ class Adapter final : public Game {
             return;
         auto &r = it->second;
         if (r.vehicle) {
+            if (r.controller == passengerFrame.target)
+                passengerFrame = {};
             renderMatrices.erase(r.controller);
             if (auto car = r.car()) {
                 if (player && player->GetVehicle() == car)
@@ -712,15 +797,22 @@ class Adapter final : public Game {
                 auto m = renderMatrices.find(it->second.controller);
                 if (m != renderMatrices.end()) {
                     auto &pose = it->second.displayed;
+                    if (passengerFrame.target != it->second.controller ||
+                        glm::distance(followCamera.anchor, glm::vec3(toGLM(m->second.pos))) > 10.f) {
+                        passengerFrame = {};
+                        passengerFrame.target = it->second.controller;
+                    }
                     followCamera.follow(p.car, glm::vec3(toGLM(m->second.pos)), dt,
                                         std::hypot(pose.vx, pose.vz));
                     return;
                 }
             }
         }
+        passengerFrame = {};
         followCamera = {};
     }
     void reset() override {
+        passengerFrame = {};
         followCamera = {};
         renderMatrices.clear();
         props.reset();
@@ -848,8 +940,8 @@ class Adapter final : public Game {
         if (hit)
             impact(r, ch, e);
         r.impactSerial = e.impact;
-        r.displayed = p;
         bool animating = animateRide(r, ch, p, mine);
+        r.displayed = p;
         if (changed || e.owner != self || (mine && r.eviction)) {
             auto car = p.car && objects.count(p.car) ? objects.at(p.car).car() : nullptr;
             if (mine && p.car && !car && p.seat)
@@ -860,7 +952,7 @@ class Adapter final : public Game {
                 !ch->GetEnteringVehicle() && !field<uint8_t>(ch, 0x7b1)) {
                 // The previous driver can still be playing the exit animation.
                 auto driver = field<CCharacter *>(car, 0x4e4);
-                if (p.seat || !driver || driver == ch || !isPlayer(driver))
+                if (p.seat || ((!driver || driver == ch || !isPlayer(driver)) && !takingOver(p.car)))
                     ch->TeleportToVehicle(car, p.seat, false);
             }
             if (p.health > 0 && (respawn || !r.revision || ch->GetHealth() <= 0 || ch->GetDeadState() == 3)) {
@@ -873,9 +965,12 @@ class Adapter final : public Game {
                     rideCar = requestedCar = sinceE = 0;
                 }
             }
+            // The forced exit already placed the local actor at the door.
+            // Publish that endpoint without first applying the old seated pose.
+            bool exiting = r.eviction && p.ride.action == Evicted && !car;
             if (!animating)
                 r.eviction = false;
-            if (!animating && !car && !r.reaction && !(mine && hit)) {
+            if (!animating && !car && !r.reaction && !exiting && !(mine && hit)) {
                 actor.SetPosition(p.x, p.y, p.z);
                 actor.SetRotation(0, sinf(p.yaw / 2), 0, cosf(p.yaw / 2));
             }
@@ -1075,10 +1170,43 @@ static void __fastcall releasePiece(void *piece, void *) {
     freePiece.thiscall(piece);
 }
 static void __fastcall staticImpact(void *mgr, void *, void *data) {
-    if (session && session->self && data && field<void *>(data, 0x3c))
+    if (session && session->self && data && field<void *>(data, 0x3c)) {
+        // A passenger can never win prop ownership. Suppress the speculative
+        // local smash before it creates independent linked fence segments.
+        // Authoritative recreation calls the original trampoline directly.
+        if (game.passenger() && !game.props.restoring) {
+            field<Id>(data, 0x30) = 0;
+            field<uint8_t>(data, 0x38) = 0;
+            return;
+        }
         game.props.smash(mgr, data);
-    else
+    } else
         smashStatic.thiscall(mgr, data);
+}
+// The PC input manager polls all devices before dispatching mouse
+// events and evaluating the global action maps. Drain DirectInput as
+// usual, then neutralize both samples so escape and key-up cannot leak.
+static InlineHook dispatchInput;
+static void __fastcall routeInput(char *manager, void *) {
+    // Consume the key that closed the last blocker even when Lua runs
+    // before the poll that receives its DirectInput event.
+    static bool closing = false;
+    bool blocked = InputBlocked();
+    if (blocked || closing) {
+        std::memset(manager + 0x18, 0, 2 * 256); // keyboard
+        std::memset(manager + 0x220, 0, 2 * 20); // mouse
+        if (field<uint16_t>(manager, 0x590))
+            std::memset(manager + 0x248 + 0x98, 0, 0xa0); // DirectInput pad axes and buttons
+        if (field<uint16_t>(manager, 0x592)) {
+            auto pad = manager + 0x3bc;
+            std::memset(pad + 0xf0, 0, 0x40); // buttons and triggers
+            std::memset(pad + 0x13c, 0, 16);  // sticks
+            std::memset(pad + 0x14c, 0, 20);  // previous buttons, excluding connection flags
+            std::memset(pad + 0x163, 0, 16);
+        }
+    }
+    closing = blocked;
+    dispatchInput.thiscall(manager);
 }
 static InlineHook characterStep, fireWeapon, addTargets;
 static InlineHook attackMode, receiveMode, enterVehicle, exitVehicle;
@@ -1290,6 +1418,7 @@ void InstallHooks() {
         y += out.Y * Overlay::height;
         return true;
     };
+    dispatchInput = InlineHook::Create(0x56a04f, routeInput);
     crashCamera = InlineHook::Create(0x55c92e, crashUpdate);
     carPose = InlineHook::Create(0x58bd65, vehiclePose<false>);
     bikePose = InlineHook::Create(0x581700, vehiclePose<true>);
@@ -1360,11 +1489,13 @@ void Update(CCharacter *player, float dt) {
         return;
     try {
         game.frame(player);
-        game.props.frame(*session, dt);
+
         for (auto &e : game.outgoing)
             session->emit(e);
         game.outgoing.clear();
         session->update(dt);
+        // Consume car and scenery snapshots from the same received tick.
+        game.props.frame(*session, dt);
         game.trackPassenger(dt);
         for (auto id : game.hits)
             for (auto &[name, vm] : session->scripts)

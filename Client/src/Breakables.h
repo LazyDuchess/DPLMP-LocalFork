@@ -55,15 +55,22 @@ struct Breakables {
         p.aimZ = cap(w.Z);
         return p;
     }
-    static void placeBody(void *piece, void *body, const Pose &p) {
+    static void placeBody(void *piece, void *body, const Pose &p, bool replica) {
         auto q = glm::quat(glm::vec3(p.pitch, p.yaw, p.roll));
         alignas(16) Vector4 pos(p.x, p.y, p.z, 1), rot(q.x, q.y, q.z, q.w), linear(p.vx, p.vy, p.vz, 0),
             angular(p.aimX, p.aimY, p.aimZ, 0);
+        // Only the owner integrates motion. On handoff restore its linear
+        // and angular velocity, including a spinning or falling fence.
+        if (replica)
+            linear = angular = Vector4{};
         reinterpret_cast<void(__fastcall *)(void *, Vector4 *)>(0x5c5133)(body, &linear);
         reinterpret_cast<void(__fastcall *)(void *, Vector4 *)>(0x5c514b)(body, &angular);
         reinterpret_cast<void(__fastcall *)(void *, Vector4 *, Vector4 *)>(0x5c4eda)(body, &pos, &rot);
         // Physical::Draw blends the fragment cache with the rigid body matrix.
-        std::memcpy(piece, static_cast<char *>(body) + 0x10, sizeof(Matrix));
+        auto shown = networkMatrix(p);
+        std::memcpy(piece, &shown, sizeof(Matrix));
+        if (replica)
+            renderMatrices.insert_or_assign(piece, shown);
     }
     void receive(PropKey key, const LooseProp &next) {
         if (!broken.count(key))
@@ -101,6 +108,8 @@ struct Breakables {
             return;
         key.second = Id(offset / 16);
         auto &b = moving[key];
+        if (b.piece != piece && b.piece && restoring)
+            discard(b.piece);
         b.piece = piece;
         b.retry = 0;
         if (!b.active) {
@@ -120,7 +129,10 @@ struct Breakables {
         // collision bounds, materials and model from the resident region.
         alignas(16) unsigned char data[0x50]{};
         auto &p = b.state.pose;
-        field<Vector4>(data, 0) = {p.vx, p.vy, p.vz, 0};
+        // A persistent body already contains the result of the impact.
+        // Only one-shot debris needs another impulse on the receiving PC.
+        if (!b.active)
+            field<Vector4>(data, 0) = {p.vx, p.vy, p.vz, 0};
         field<Vector4>(data, 0x10) = {p.x, p.y, p.z, 1};
         field<float>(data, 0x20) = b.state.force;
         data[0x2c] = data[0x2f] = 1;
@@ -179,9 +191,7 @@ struct Breakables {
                 if (tick)
                     b.cursor.enqueue(state.pose);
                 const auto &p = b.correct ? state.pose : b.cursor.buffered(dt * s.tickRate());
-                placeBody(b.piece, body, p);
-                if (state.owner != s.self)
-                    renderMatrices.insert_or_assign(b.piece, field<Matrix>(body, 0x10));
+                placeBody(b.piece, body, p, state.owner != s.self);
                 b.correct = false;
                 b.sent = p;
             } else if (tick) {

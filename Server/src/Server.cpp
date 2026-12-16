@@ -516,10 +516,8 @@ void Server::receive(Connection &c, Packet &p) {
                 }
                 x.pose.ride = {x.pose.ride.serial + 1, pose.car, Evicted};
                 x.pose.car = x.pose.seat = 0;
-                auto &parked = car->second.pose;
-                x.pose.x = parked.x - 2.f * std::cos(parked.yaw);
-                x.pose.z = parked.z + 2.f * std::sin(parked.yaw);
-                x.pose.y = parked.y;
+                // The victim reports the endpoint of the native exit.
+                // Keep the last known position until that sample arrives.
                 ++x.revision;
                 boarding.erase(other);
             }
