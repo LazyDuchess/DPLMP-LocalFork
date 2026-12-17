@@ -30,17 +30,46 @@ static void drive(CHandling *h, const Pose &p) {
 // Section and moving-part indices are separate on disk and in memory.
 // The renderer uses +0x10c for morph weights and visibility. +0x110 is
 // just the optional transform track, whose 0x91 flag selects world space.
+// Collect the same physical joints used by CVehicle at 0x59f602. The
+// moving-part cache may still correspond to another physics step when the
+// network samples the live chassis. Resolve section -> hierarchy -> track.
+static void sampleHinges(CVehicle *car, Matrix (&world)[20], bool (&live)[20]) {
+    auto sections = field<char *>(car, 0x10c);
+    auto hierarchy = field<char *>(car, 0x44);
+    auto offsets = field<char *>(car, 0x48);
+    auto indices = field<Id *>(car, 0x6c);
+    auto spec = field<void *>(car, 0x40);
+    if (!sections || !hierarchy || !offsets || !indices || !spec)
+        return;
+    Id count = std::min<Id>(20, field<uint16_t>(spec, 0x24));
+    for (Id i = 0; i < count; ++i) {
+        auto section = sections + i * 0x34;
+        auto stage = field<int16_t>(section, 0xc);
+        auto joint = field<void *>(section, 0x14);
+        if ((stage != 2 && stage != 3) || !joint)
+            continue;
+        Id slot = field<uint16_t>(hierarchy + indices[i] * 0x20, 0x18);
+        if (slot >= 20)
+            continue;
+        world[slot] = fromGLM(toGLM(field<Matrix>(joint, 0x10)) * toGLM(field<Matrix>(offsets, i * 0x50)));
+        live[slot] = true;
+    }
+}
 static void readPanels(CVehicle *car, Pose &p) {
     auto parts = field<char *>(car, 0x110);
     auto sections = field<char *>(car, 0x10c);
     p.panels.clear();
+    Matrix world[20];
+    bool live[20]{};
+    if (parts && sections)
+        sampleHinges(car, world, live);
     const float origin[] = {p.x, p.y, p.z};
     auto weight = [](float value) -> uint8_t {
         return std::isfinite(value) ? uint8_t(std::lround(std::clamp(value, 0.f, 1.f) * 255)) : 0;
     };
     for (Id i = 0; i < 20; ++i) {
         Panel panel;
-        panel.transformed = parts && !parts[i * 0xa0 + 0x90];
+        panel.transformed = live[i] || (parts && !parts[i * 0xa0 + 0x90]);
         if (sections && i < field<Id>(car, 0x74)) {
             auto section = sections + 0x34 * i;
             panel.crush = weight(field<float>(section, 4));
@@ -52,9 +81,10 @@ static void readPanels(CVehicle *car, Pose &p) {
             continue;
         if (panel.transformed) {
             auto part = parts + i * 0xa0;
-            panel.worldSpace = part[0x91] != 0;
+            panel.worldSpace = live[i] || part[0x91] != 0;
+            const auto &matrix = live[i] ? world[i] : field<Matrix>(part, 0x10);
             for (int j = 0; j < 12; ++j) {
-                float f = field<float>(part, 0x10 + 16 * (j / 3) + 4 * (j % 3));
+                float f = matrix.M[j / 3][j % 3];
                 if (panel.worldSpace && j >= 9)
                     f -= origin[j - 9];
                 float limit = j < 9 ? 4.f : 31.f;
@@ -65,7 +95,57 @@ static void readPanels(CVehicle *car, Pose &p) {
         p.panels.emplace(i, panel);
     }
 }
-static void restorePanels(CVehicle *car, const Pose &p) {
+// World-space tracks on the wire are relative to the chassis origin but
+// still use the axes of the source tick. Undo its rotation before blending
+// so a turn never swings the hinge ahead of the bumper.
+static glm::mat4 localPanel(const Panel &panel, const Pose &source) {
+    glm::mat4 m(1.f);
+    for (int j = 0; j < 12; ++j)
+        m[j / 3][j % 3] = panel.matrix[j] / 1024.f;
+    if (panel.worldSpace) {
+        auto q = glm::quat(glm::vec3(source.pitch, source.yaw, source.roll));
+        m = glm::mat4_cast(glm::conjugate(q)) * m;
+    }
+    return m;
+}
+static glm::mat4 panelAt(Id i, const Panel &panel, const Pose &shown, const Motion *motion) {
+    if (!motion || motion->snapshots.size() < 2)
+        return localPanel(panel, shown);
+    const auto &a = motion->snapshots[0], &b = motion->snapshots[1];
+    auto next = localPanel(panel, b);
+    auto it = a.panels.find(i);
+    if (it == a.panels.end() || !it->second.transformed || it->second.worldSpace != panel.worldSpace)
+        return next;
+    auto prev = localPanel(it->second, a);
+    // Match the game's four-vector matrix blend. Keep the damage and
+    // visibility flags discrete, including on the first frame after repair.
+    return prev + (next - prev) * float(motion->phase);
+}
+struct HangingPanels {
+    CVehicle *car = nullptr;
+    std::map<Id, glm::mat4> local;
+};
+static std::map<CHandling *, HangingPanels> hangingPanels;
+static void drawHangingPanels(CHandling *h, const Matrix &chassis) {
+    auto found = hangingPanels.find(h);
+    if (found == hangingPanels.end())
+        return;
+    auto parts = field<char *>(found->second.car, 0x110);
+    if (!parts)
+        return;
+    // The game blends the +0x50 and +0x10 transforms independently of
+    // the chassis. Both must use the exact pose selected for this draw.
+    for (auto &[i, local] : found->second.local) {
+        auto part = parts + i * 0xa0;
+        if (!part[0x90] && part[0x91]) {
+            auto world = fromGLM(toGLM(chassis) * local);
+            field<Matrix>(part, 0x10) = field<Matrix>(part, 0x50) = world;
+            part[0x92] = 0;
+            part[0x93] = 1;
+        }
+    }
+}
+static void restorePanels(CVehicle *car, const Pose &p, const Motion *motion, CHandling *remote) {
     auto &next = p.panels;
     auto sections = field<char *>(car, 0x10c);
     if (!sections && !next.empty()) {
@@ -73,7 +153,6 @@ static void restorePanels(CVehicle *car, const Pose &p) {
         sections = field<char *>(car, 0x10c);
     }
     auto parts = field<char *>(car, 0x110);
-    const float origin[] = {p.x, p.y, p.z};
     for (Id i = 0; i < 20; ++i) {
         auto it = next.find(i);
         bool active = it != next.end();
@@ -97,13 +176,18 @@ static void restorePanels(CVehicle *car, const Pose &p) {
         }
         if (!panel.transformed && (!parts || parts[i * 0xa0 + 0x90]))
             continue;
-        alignas(16) Matrix m({1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1});
+        alignas(16) Matrix m = fromGLM(glm::mat4(1.f));
         if (panel.transformed) {
-            for (int j = 0; j < 12; ++j)
-                m.M[j / 3][j % 3] = panel.matrix[j] / 1024.f;
-            if (panel.worldSpace)
-                for (int j = 0; j < 3; ++j)
-                    m.M[3][j] += origin[j];
+            auto local = panelAt(i, panel, p, motion);
+            if (panel.worldSpace) {
+                if (remote) {
+                    auto &frame = hangingPanels[remote];
+                    frame.car = car;
+                    frame.local.emplace(i, local);
+                }
+                m = fromGLM(toGLM(networkMatrix(p)) * local);
+            } else
+                m = fromGLM(local);
         }
         using Restore = void(__thiscall *)(CVehicle *, int, Matrix *, bool, bool);
         reinterpret_cast<Restore>(0x5a486f)(car, i, &m, panel.worldSpace, !panel.transformed);

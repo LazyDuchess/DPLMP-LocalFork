@@ -133,6 +133,21 @@ int main(int argc, char **argv) {
         cursor.start(left);
         if (cursor.buffered(1).x != left.x)
             throw std::runtime_error("stale car after correction");
+        cursor.start(left);
+        cursor.enqueue(right);
+        if (cursor.vehicle(.5).x != 2 || cursor.vehicle(.5).x != 4 || cursor.vehicle(2).x != 4)
+            throw std::runtime_error("vehicle delay or extrapolation on packet loss");
+        cursor.enqueue(next);
+        auto third = next;
+        third.x = 12;
+        cursor.enqueue(third);
+        auto recovering = cursor.vehicle(.5).x;
+        if (recovering <= 6 || recovering >= 8 || cursor.vehicle(2).x != 12)
+            throw std::runtime_error("vehicle burst recovery");
+        cursor.start(left);
+        if (cursor.vehicle(1).x != left.x)
+            throw std::runtime_error("stale vehicle after authority change");
+        std::cout << "pass: vehicle latency, packet gaps and authority changes\n";
         Pose invalidFall;
         invalidFall.fall = LandMoving + 1;
         if (invalidFall.valid())

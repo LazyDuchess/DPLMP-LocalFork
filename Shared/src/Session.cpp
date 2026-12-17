@@ -327,9 +327,9 @@ void Session::update(double dt) {
         if (e.owner == self || !e.owner)
             return game.apply(e, self);
         Entity view = e;
-        view.pose = e.kind == Vehicle ? motion.at(e.id).buffered(dt * rate)
-                                      : motion.at(e.id).advance(e.pose, dt * rate);
-        game.apply(view, self);
+        auto &cursor = motion.at(e.id);
+        view.pose = e.kind == Vehicle ? cursor.vehicle(dt * rate) : cursor.advance(e.pose, dt * rate);
+        game.apply(view, self, e.kind == Vehicle ? &cursor : nullptr);
     };
     // Materialize cars first so passengers can resolve their seat immediately.
     for (auto &[id, e] : scene)

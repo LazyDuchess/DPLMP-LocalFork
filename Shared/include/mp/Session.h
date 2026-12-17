@@ -20,6 +20,15 @@ struct Motion {
             phase = 0;
         }
     }
+    // A vehicle already interpolates from the previous server tick. Don't
+    // hold a second full tick in reserve. Drain bursts gradually and stop
+    // at the newest confirmed pose if the next packet is late.
+    const Pose &vehicle(double ticks) {
+        phase = std::max(0., phase);
+        if (snapshots.size() > 2)
+            ticks *= 1.10;
+        return buffered(ticks);
+    }
     const Pose &buffered(double ticks) {
         if (snapshots.size() < 2)
             return shown;
@@ -97,7 +106,7 @@ struct Game {
     virtual void playback(Id, const Effect &) {}
     virtual void reset() {}
     virtual void erase(Id) {}
-    virtual void apply(const Entity &, Id) {}
+    virtual void apply(const Entity &, Id, const Motion * = nullptr) {}
     virtual bool sample(const Entity &, Pose &) { return false; }
     virtual int api(const char *, lua_State *) { return 0; }
 };

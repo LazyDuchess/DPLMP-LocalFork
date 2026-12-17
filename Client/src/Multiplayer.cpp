@@ -52,6 +52,7 @@ static void equip(Id item) {
     reinterpret_cast<void(__thiscall *)(Node *, bool *, int *)>(0x49ae73)(&node, &active, &wire);
 }
 static InlineHook messageMelee, takeDamage, runMode, shoot, bullet, explosion, trace;
+static Matrix networkMatrix(const Pose &p);
 #include "ReplicaState.h"
 #include "MapMarkers.h"
 struct Replica {
@@ -194,7 +195,12 @@ template <bool bike> static Matrix *__fastcall vehiclePose(CHandling *h, void *,
 template <bool bike> static Matrix *__fastcall vehicleMatrix(CHandling *h, void *, Matrix *out, float alpha) {
     auto i = renderMatrices.find(h);
     if (i != renderMatrices.end()) {
-        *out = passengerFrame.use(h, i->second);
+        // Only the actual CVehicle::Draw query may latch a new frame.
+        // Earlier simulation queries can run before the next network update.
+        bool drawing = CALL_SITE == 0x5a2fb1;
+        *out = drawing || passengerFrame.latched ? passengerFrame.use(h, i->second) : i->second;
+        if (drawing)
+            drawHangingPanels(h, *out);
         return out;
     }
     return (bike ? bikeMatrix : carMatrix).thiscall<Matrix *>(h, out, alpha);
@@ -778,6 +784,7 @@ class Adapter final : public Game {
             if (r.controller == passengerFrame.target)
                 passengerFrame = {};
             renderMatrices.erase(r.controller);
+            hangingPanels.erase(r.controller);
             if (auto car = r.car()) {
                 if (player && player->GetVehicle() == car)
                     player->EjectFromVehicle();
@@ -828,6 +835,7 @@ class Adapter final : public Game {
         passengerFrame = {};
         followCamera = {};
         renderMatrices.clear();
+        hangingPanels.clear();
         props.reset();
         Overlay::labels.clear();
         typing.clear();
@@ -847,6 +855,7 @@ class Adapter final : public Game {
     }
     void frame(CCharacter *ch) {
         renderMatrices.clear();
+        hangingPanels.clear();
         player = ch;
         Overlay::labels.clear();
         if (!blocked())
@@ -872,7 +881,7 @@ class Adapter final : public Game {
         for (auto &[id, e] : local)
             apply(e, 0);
     }
-    void apply(const Entity &e, Id self) override {
+    void apply(const Entity &e, Id self, const Motion *motion = nullptr) override {
         if (!player)
             return;
         if (objects.count(e.id) && objects.at(e.id).model != e.model)
@@ -905,7 +914,7 @@ class Adapter final : public Game {
                 place(r.car(), r.controller, p, !r.owned);
                 if (r.controller && !r.owned && e.owner)
                     drive(r.controller, p);
-                restorePanels(r.car(), p);
+                restorePanels(r.car(), p, motion, r.owned ? nullptr : r.controller);
                 if ((p.buttons & VehicleExploded || p.health == 0) && !field<uint8_t>(r.car(), 0x45c) &&
                     r.revision != e.revision)
                     r.car()->Explode();
