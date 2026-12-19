@@ -145,7 +145,8 @@ static void drawHangingPanels(CHandling *h, const Matrix &chassis) {
         }
     }
 }
-static void restorePanels(CVehicle *car, const Pose &p, const Motion *motion, CHandling *remote) {
+static void restorePanels(CVehicle *car, const Pose &p, const Motion *motion, CHandling *remote,
+                          const VehicleTransform &transform) {
     auto &next = p.panels;
     auto sections = field<char *>(car, 0x10c);
     if (!sections && !next.empty()) {
@@ -185,7 +186,7 @@ static void restorePanels(CVehicle *car, const Pose &p, const Motion *motion, CH
                     frame.car = car;
                     frame.local.emplace(i, local);
                 }
-                m = fromGLM(toGLM(networkMatrix(p)) * local);
+                m = fromGLM(transform.matrix() * local);
             } else
                 m = fromGLM(local);
         }

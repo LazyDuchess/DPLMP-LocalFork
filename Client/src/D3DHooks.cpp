@@ -14,28 +14,23 @@ namespace D3DHooks {
 
     bool ExtractMode = false;
     int LocalSlot = 0;
-    static HWND gameWindow = nullptr;
-    static bool positionPending = false;
-
-    enum eD3D9 : int {
-        CreateDevice = 16
+    // PC renderer used by both builds. It copies these parameters for
+    // CreateDevice and every Reset, including resolution and AA changes.
+    struct Renderer {
+        BYTE reset, lost;
+        BYTE reserved[0x158 - 2];
+        BYTE windowed;
+        BYTE padding[7];
+        IDirect3D9* api;
+        IDirect3DDevice9* device;
+        D3DDEVTYPE type;
+        D3DPRESENT_PARAMETERS params;
+        HWND focus;
     };
-
-    enum eD3D9Device : int {
-        Reset = 16,
-        Present = 17,
-        CreateVertexShader = 91,
-        CreatePixelShader = 106,
-        SetPixelShader = 107
-    };
-
-    static InlineHook createDeviceHook{};
-    static InlineHook presentHook{};
-    static IDirect3DDevice9* gameDevice = nullptr;
-    static InlineHook createPixelShaderHook{};
-
+    static_assert(offsetof(Renderer, device) == 0x164);
+    static_assert(offsetof(Renderer, focus) == 0x1a4);
+    static InlineHook createDeviceHook, presentHook, createPixelShaderHook;
     static XXH64_hash_t const seed = 0;
-    static bool hookedDevice = false;
 
     static size_t GetShaderSize(const DWORD* code) {
         size_t i = 0;
@@ -63,36 +58,61 @@ namespace D3DHooks {
         if (std::filesystem::exists(fileLoc))
         {
             std::string hlsl = ReadTextFile(fileLoc);
-            ID3DBlob* compiledShader;
-            ID3DBlob* errors;
-            HRESULT compileResult = D3DCompile(hlsl.c_str(), hlsl.size(), "Shader", NULL, NULL, "main", "ps_3_0", 0 , 0, &compiledShader, &errors);
-            if (!SUCCEEDED(compileResult)) {
-                printf("Shader compilation FAILED!\n");
-                printf("%s", (const char*)errors->GetBufferPointer());
-                printf("\n");
+            ID3DBlob *compiledShader = nullptr, *errors = nullptr;
+            HRESULT result = D3DCompile(hlsl.c_str(), hlsl.size(), "Shader", nullptr, nullptr, "main", "ps_3_0",
+                                        0, 0, &compiledShader, &errors);
+            if (errors) {
+                printf("%s\n", static_cast<const char*>(errors->GetBufferPointer()));
+                errors->Release();
             }
-            HRESULT result = createPixelShaderHook.stdcall<HRESULT>(device, compiledShader->GetBufferPointer(), ppShader);
-            compiledShader->Release();
-            errors->Release();
-            compiledShader = nullptr;
-            errors = nullptr;
-            return result;
+            if (SUCCEEDED(result)) {
+                result = createPixelShaderHook.stdcall<HRESULT>(device, compiledShader->GetBufferPointer(), ppShader);
+                compiledShader->Release();
+                return result;
+            }
         }
         return createPixelShaderHook.stdcall<HRESULT>(device, pFunction, ppShader);
     }
 
-    static void SetWindowed(D3DPRESENT_PARAMETERS& params) {
-        params.Windowed = TRUE;
-        params.FullScreen_RefreshRateInHz = 0;
-        params.BackBufferFormat = D3DFMT_UNKNOWN;
-        params.PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT;
-        params.MultiSampleType = D3DMULTISAMPLE_NONE;
-        params.MultiSampleQuality = 0;
+    // Keep the native A8R8G8B8 colour target. UNKNOWN can select X8R8G8B8
+    // on the desktop and discard the alpha used by the world shadow pass.
+    static void PrepareReset(Renderer* renderer) {
+        auto& p = renderer->params;
+        p.Windowed = TRUE;
+        p.FullScreen_RefreshRateInHz = 0;
+        p.BackBufferFormat = D3DFMT_A8R8G8B8;
+        p.EnableAutoDepthStencil = TRUE;
+        p.AutoDepthStencilFormat = D3DFMT_D24S8;
+        if (p.MultiSampleType == D3DMULTISAMPLE_NONE) {
+            p.MultiSampleQuality = 0;
+            return;
+        }
+        D3DDEVICE_CREATION_PARAMETERS creation{};
+        DWORD colour = 0, depth = 0;
+        auto api = renderer->api;
+        if (FAILED(renderer->device->GetCreationParameters(&creation)) ||
+            FAILED(api->CheckDeviceMultiSampleType(creation.AdapterOrdinal, renderer->type,
+                p.BackBufferFormat, TRUE, p.MultiSampleType, &colour)) ||
+            FAILED(api->CheckDeviceMultiSampleType(creation.AdapterOrdinal, renderer->type,
+                p.AutoDepthStencilFormat, TRUE, p.MultiSampleType, &depth)) || !colour || !depth) {
+            p.MultiSampleType = D3DMULTISAMPLE_NONE;
+            p.MultiSampleQuality = 0;
+        } else {
+            p.MultiSampleQuality = std::min(p.MultiSampleQuality, std::min(colour, depth) - 1);
+        }
     }
 
-    static void PositionWindow() {
+    static HWND positioned = nullptr;
+    static DWORD checkUntil = 0;
+    static bool firstPresent = true;
+    static void PositionWindow(HWND gameWindow) {
+        if (!LocalSlot || !IsWindow(gameWindow) || IsIconic(gameWindow))
+            return;
+        const DWORD now = GetTickCount();
+        if (positioned == gameWindow && LONG(now - checkUntil) >= 0)
+            return;
         RECT area{};
-        if (!IsWindow(gameWindow) || !SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0))
+        if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0))
             return;
         const DWORD style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
         auto ex = GetWindowLongW(gameWindow, GWL_EXSTYLE) & ~WS_EX_TOPMOST;
@@ -104,19 +124,22 @@ namespace D3DHooks {
         if (height <= 0) return;
         int width = height * 16 / 9 + borderX;
         height += borderY;
+        int x = area.left + (LocalSlot - 1) * half + (half - width) / 2;
+        int y = area.top + (area.bottom - area.top - height) / 2;
+        RECT current{};
+        if (positioned == gameWindow && GetWindowRect(gameWindow, &current) &&
+            current.left == x && current.top == y && current.right == x + width &&
+            current.bottom == y + height && (GetWindowLongW(gameWindow, GWL_STYLE) & WS_CAPTION))
+            return;
         SetWindowLongW(gameWindow, GWL_STYLE, style);
         SetWindowLongW(gameWindow, GWL_EXSTYLE, ex);
         SetWindowTextW(gameWindow, LocalSlot == 1 ? L"DPLMP [1]" : L"DPLMP [2]");
-        SetWindowPos(gameWindow, HWND_NOTOPMOST,
-            area.left + (LocalSlot - 1) * half + (half - width) / 2,
-            area.top + (area.bottom - area.top - height) / 2,
-            width, height, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-    }
-
-    static InlineHook resetHook{};
-    static HRESULT __stdcall Reset_Hook(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params) {
-        if (params) SetWindowed(*params);
-        return resetHook.stdcall<HRESULT>(device, params);
+        if (SetWindowPos(gameWindow, HWND_NOTOPMOST, x, y, width, height,
+                         SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE) && positioned != gameWindow) {
+            // Startup can restore the fullscreen style after the first resize.
+            positioned = gameWindow;
+            checkUntil = now + 2000;
+        }
     }
 
     // The game ends multiple scenes per frame, including offscreen map
@@ -128,11 +151,16 @@ namespace D3DHooks {
         if (SUCCEEDED(device->GetRenderTarget(0, &target))) {
             D3DSURFACE_DESC desc{};
             D3DVIEWPORT9 saved{};
-            if (target == back && SUCCEEDED(back->GetDesc(&desc)) &&
-                SUCCEEDED(device->GetViewport(&saved)) && SUCCEEDED(device->BeginScene())) {
-                D3DVIEWPORT9 full{0, 0, desc.Width, desc.Height, 0.f, 1.f};
-                if (SUCCEEDED(device->SetViewport(&full))) {
-                    Overlay::render(device);
+            if (SUCCEEDED(back->GetDesc(&desc)) && SUCCEEDED(device->GetViewport(&saved)) &&
+                SUCCEEDED(device->BeginScene())) {
+                // Some post-processing paths leave their intermediate target
+                // bound. Only draw on the swap chain, then restore the pass.
+                if (target == back || SUCCEEDED(device->SetRenderTarget(0, back))) {
+                    D3DVIEWPORT9 full{0, 0, desc.Width, desc.Height, 0.f, 1.f};
+                    if (SUCCEEDED(device->SetViewport(&full)))
+                        Overlay::render(device);
+                    if (target != back)
+                        device->SetRenderTarget(0, target);
                     device->SetViewport(&saved);
                 }
                 device->EndScene();
@@ -142,58 +170,72 @@ namespace D3DHooks {
         back->Release();
     }
 
-    static HRESULT __stdcall Present_Hook(IDirect3DDevice9* device, const RECT* src, const RECT* dst,
-                                          HWND window, const RGNDATA* dirty) {
-        if (device == gameDevice) {
-            ExtractMode = false;
-            DrawOverlay(device);
-            Multiplayer::FinishRender();
-            if (positionPending) {
-                positionPending = false;
-                PositionWindow();
+    static void HookShaders(IDirect3DDevice9* device) {
+        static bool installed = false;
+        if (!installed && device) {
+            auto table = *reinterpret_cast<void***>(device);
+            createPixelShaderHook = InlineHook::Create(table[106], CreatePixelShader_Hook);
+            installed = createPixelShaderHook.m_Result == InjectionResult::Success;
+        }
+    }
+
+    static void UseWindowedMode() {
+        // The game also consults this flag when sizing the viewport and
+        // deciding whether to switch the monitor's display mode.
+        *reinterpret_cast<BYTE*>(0x6dbd90) = 1;
+    }
+
+    static HRESULT __fastcall CreateDevice_Hook(Renderer* renderer, void*, UINT* adapter,
+                                                UINT* mode, bool* windowed) {
+        if (LocalSlot) {
+            // Select the engine's own windowed branch before it computes
+            // the back buffer, stencil format and multisample capabilities.
+            UseWindowedMode();
+            *windowed = true;
+            positioned = nullptr;
+            firstPresent = true;
+            PositionWindow(renderer->focus);
+        }
+        HRESULT hr = createDeviceHook.thiscall<HRESULT>(renderer, adapter, mode, windowed);
+        if (SUCCEEDED(hr))
+            HookShaders(renderer->device);
+        return hr;
+    }
+
+    // Hook the game's frame boundary. The device can already exist on
+    // Steam startup, or be replaced after the initial graphics setup.
+    static void __fastcall Present_Hook(Renderer* renderer, void*) {
+        ExtractMode = false;
+        auto device = renderer->device;
+        if (device && LocalSlot) {
+            auto& params = renderer->params;
+            if (!params.Windowed) {
+                UseWindowedMode();
+                renderer->windowed = 1;
+                renderer->reset = 1;
             }
+            if (firstPresent || renderer->reset || renderer->lost) {
+                // Device setup may take longer than the initial sizing grace period.
+                checkUntil = GetTickCount() + 2000;
+                firstPresent = false;
+            }
+            HWND window = IsWindow(params.hDeviceWindow) ? params.hDeviceWindow : renderer->focus;
+            PositionWindow(window);
+            if (renderer->reset || renderer->lost)
+                PrepareReset(renderer);
         }
-        return presentHook.stdcall<HRESULT>(device, src, dst, window, dirty);
+        if (device && !renderer->lost && !renderer->reset)
+            DrawOverlay(device);
+        Multiplayer::FinishRender();
+        presentHook.thiscall(renderer);
     }
 
-    static void HookDevice(void** deviceVTable) {
-        if (LocalSlot)
-            resetHook = InlineHook::Create(deviceVTable[eD3D9Device::Reset], Reset_Hook);
-        presentHook = InlineHook::Create(deviceVTable[eD3D9Device::Present], Present_Hook);
-        createPixelShaderHook = InlineHook::Create(deviceVTable[eD3D9Device::CreatePixelShader], CreatePixelShader_Hook);
+    void Initialize() {
+        static bool installed = false;
+        if (installed)
+            return;
+        presentHook = InlineHook::Create(0x5e57e2, Present_Hook);
+        createDeviceHook = InlineHook::Create(0x5e5563, CreateDevice_Hook);
+        installed = true;
     }
-
-    static HRESULT __stdcall CreateDevice_Hook(
-        IDirect3D9* self,
-        UINT Adapter,
-        D3DDEVTYPE DeviceType,
-        HWND hFocusWindow,
-        DWORD BehaviorFlags,
-        D3DPRESENT_PARAMETERS* pParams,
-        IDirect3DDevice9** ppDevice)
-    {
-        if (LocalSlot && pParams) {
-            gameWindow = pParams->hDeviceWindow ? pParams->hDeviceWindow : hFocusWindow;
-            SetWindowed(*pParams);
-            positionPending = true;
-        }
-        HRESULT res = createDeviceHook.stdcall<HRESULT>(self, Adapter, DeviceType, hFocusWindow, BehaviorFlags, pParams, ppDevice);
-
-        if (!hookedDevice && SUCCEEDED(res)) {
-            hookedDevice = true;
-            IDirect3DDevice9* device = *ppDevice;
-            void** deviceVTable = *(void***)device;
-            gameDevice = device;
-            HookDevice(deviceVTable);
-        }
-
-        return res;
-    }
-
-	void Initialize() {
-		IDirect3D9* dummyd3d9 = Direct3DCreate9(D3D_SDK_VERSION);
-		void** d3dvtable = *(void***)dummyd3d9;
-
-        createDeviceHook = InlineHook::Create(d3dvtable[eD3D9::CreateDevice], CreateDevice_Hook);
-	}
 }

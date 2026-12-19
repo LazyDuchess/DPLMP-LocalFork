@@ -3,6 +3,7 @@
 #include "Core.h"
 #include "TextOverlay.h"
 #include "PassengerCamera.h"
+#include "VehicleTransform.h"
 #include "dpl/CLifeSystem.h"
 #include "dpl/GameCamera.h"
 #ifdef _MSC_VER
@@ -47,6 +48,7 @@ struct Replica {
     CHandling *controller = nullptr;
     CCharacter *character = nullptr;
     Pose displayed;
+    VehicleTransform transform;
     bool owned = false, isPlayer = false;
     Id rideSerial = 0, impactSerial = 0;
     float grace = 0, reaction = 0;
@@ -245,18 +247,19 @@ static Matrix networkMatrix(const Pose &p) {
     m[3] = glm::vec4(p.x, p.y, p.z, 1);
     return fromGLM(m);
 }
-static void place(CVehicle *car, CHandling *h, const Pose &p, bool remote) {
+static void place(CVehicle *car, CHandling *h, const Pose &p, const VehicleTransform &transform,
+                  bool remote) {
     auto physics = body(h);
     if (!physics)
         return;
-    auto q = glm::quat(glm::vec3(p.pitch, p.yaw, p.roll));
+    const auto &q = transform.rotation;
     // Refresh the native cache as well so taking control starts at the last
     // displayed transform and the original interpolation path can resume.
     using Teleport = void(__thiscall *)(CHandling *, Vector4, Vector4, Vector4);
     auto teleport = field<uintptr_t>(h, 0) == 0x652780 ? 0x58ad5d : 0x58f7d4;
     reinterpret_cast<Teleport>(teleport)(h, {p.x, p.y, p.z, 1}, {q.x, q.y, q.z, q.w}, {p.vx, p.vy, p.vz, 0});
     if (remote)
-        renderMatrices.insert_or_assign(h, networkMatrix(p));
+        renderMatrices.insert_or_assign(h, fromGLM(transform.matrix()));
     // QueryVehicleDamageInternal sums the two damage accumulators.
     auto dmg = reinterpret_cast<float *>(reinterpret_cast<char *>(car) + 0x574);
     dmg[0] = 1 - p.health;
@@ -304,11 +307,21 @@ static void __fastcall setCamera(void *viewport, void *, Matrix *view) {
         if (target != renderMatrices.end() && camera && !field<void *>(camera, 0xc8)) {
             const auto &shown = passengerFrame.use(passengerFrame.target, target->second);
             followCamera.anchor = glm::vec3(toGLM(shown.pos));
-            adjusted = *view;
-            auto eye = followCamera.adjust(glm::vec3(toGLM(view->pos)), glm::quat_cast(toGLM(*view)),
+            auto native = toGLM(*view);
+            // Preserve the native handedness even for reflected view bases.
+            bool reflected = glm::determinant(glm::mat3(native)) < 0;
+            if (reflected)
+                native[2] = -native[2];
+            auto eye = followCamera.adjust(glm::vec3(native[3]), glm::quat_cast(native),
                                            field<uintptr_t>(camera, 0xc4));
-            adjusted.pos = fromGLM(glm::vec4(eye, view->pos.W));
-            view = &adjusted;
+            if (followCamera.ready) {
+                auto result = glm::mat4_cast(followCamera.facing);
+                if (reflected)
+                    result[2] = -result[2];
+                result[3] = glm::vec4(eye, view->pos.W);
+                adjusted = fromGLM(result);
+                view = &adjusted;
+            }
         }
     }
     cameraUpdate.thiscall(viewport, view);
@@ -891,10 +904,14 @@ class Adapter final : public Game {
                 auto &damage = field<float>(r.car(), 0x574);
                 damage = std::max(damage, 1.f - p.health - field<float>(r.car(), 0x578));
             } else if (e.owner != self || (changed && self)) {
-                place(r.car(), r.controller, p, !r.owned);
+                r.transform.update(p, motion, e.owner, Core::DeltaTime, changed || wasOwner || !p.health);
+                r.displayed.x = r.transform.position.x;
+                r.displayed.y = r.transform.position.y;
+                r.displayed.z = r.transform.position.z;
+                place(r.car(), r.controller, r.displayed, r.transform, !r.owned);
                 if (r.controller && !r.owned && e.owner)
                     drive(r.controller, p);
-                restorePanels(r.car(), p, motion, r.owned ? nullptr : r.controller);
+                restorePanels(r.car(), p, motion, r.owned ? nullptr : r.controller, r.transform);
                 if ((p.buttons & VehicleExploded || p.health == 0) && !field<uint8_t>(r.car(), 0x45c) &&
                     r.revision != e.revision)
                     r.car()->Explode();

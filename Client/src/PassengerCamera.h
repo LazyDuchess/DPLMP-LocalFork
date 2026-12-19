@@ -10,6 +10,7 @@ namespace Multiplayer {
 struct PassengerCamera {
     uint32_t car = 0;
     glm::vec3 anchor{}, offset{};
+    glm::quat facing{1, 0, 0, 0};
     uintptr_t mode = 0;
     float elapsed = 0, coast = 0;
     bool ready = false;
@@ -31,6 +32,11 @@ struct PassengerCamera {
     glm::vec3 adjust(glm::vec3 eye, glm::quat orientation, uintptr_t activeMode) {
         auto rotation = glm::normalize(orientation);
         auto relative = glm::conjugate(rotation) * (eye - anchor);
+        // Filter small angular steps in the chase view only. Both the eye
+        // and the submitted view basis must use this same rotation.
+        if (ready && mode == activeMode && coast > 0 && std::abs(glm::dot(facing, rotation)) > .99f)
+            rotation = glm::normalize(glm::slerp(facing, rotation, 1.f - std::exp(-48.f * elapsed)));
+        facing = rotation;
         float dt = elapsed;
         elapsed = 0;
         // At speed the native physics camera can lead the rendered car by

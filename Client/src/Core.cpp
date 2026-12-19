@@ -407,14 +407,9 @@ namespace Core {
 		return createFileHook.stdcall<HANDLE>(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 	}
 
-	static void WaitForSteamUnpack() {
-		// Purpose: Steam EXE gets unpacked on boot, so hooking before this crashes the game or doesn't work.
-		// TODO - Find a better way to do this.
-		uint8_t sig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10 };
-		while (memcmp((void*)0x634fbd, sig, sizeof(sig)) != 0)
-		{
-			//Wait
-		}
+	static bool GameCodeReady() {
+		const uint8_t sig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10 };
+		return memcmp(reinterpret_cast<const void*>(0x634fbd), sig, sizeof(sig)) == 0;
 	}
 
 	static void ProcessCommand(const std::wstring& cmd)
@@ -477,6 +472,12 @@ namespace Core {
 				WriteToMemory(0x650f54, local, sizeof(local));
 		}
 
+		// Direct local launches wait for this file to disappear. Install the
+		// renderer hooks before releasing that wait when the code is ready.
+		// Packed Steam builds must resume first to unpack their game code.
+		if (D3DHooks::LocalSlot && GameCodeReady())
+			D3DHooks::Initialize();
+
 		try {
 			std::filesystem::remove(cmdPath);
 		}
@@ -486,7 +487,9 @@ namespace Core {
 
 	void Initialize() {
 		ParseCommandLine();
-		WaitForSteamUnpack();
+		while (!GameCodeReady())
+			Sleep(1);
+		D3DHooks::Initialize();
 		if (!EnableNormalGameLoop && !SelectStartupLevel()) {
 			MessageBoxW(nullptr, L"Unable to select the startup era. Check your game executable version.",
 				L"DPLMP", MB_OK | MB_ICONERROR);
@@ -505,8 +508,6 @@ namespace Core {
 
 		// Replace My Games/Driver Parallel Lines with DPLMP user folder.
 		WriteToMemory((DWORD)0x643f90, (void*)profile, (wcslen(profile) + 1) * sizeof(wchar_t));
-
-		D3DHooks::Initialize();
 
 		// Lock timescale to full speed.
 		setGameSpeedMuliplierHook = InlineHook::Create(0x45ace8, SetGameSpeedMultiplier_Hook);
