@@ -2,6 +2,7 @@
 #include "Multiplayer.h"
 #include "Core.h"
 #include "TextOverlay.h"
+#include "PassengerCamera.h"
 #include "dpl/CLifeSystem.h"
 #include "dpl/GameCamera.h"
 #ifdef _MSC_VER
@@ -36,21 +37,6 @@ static void notify(const char *msg) {
     }
 }
 
-// Use the game's GiveWeapon mission node with an initialized base and no mission links.
-static void equip(Id item) {
-    struct Node {
-        uintptr_t table;
-        char fields[28];
-        int model;
-        int padding;
-    } node{};
-    reinterpret_cast<void(__thiscall *)(Node *)>(0x486d41)(&node);
-    node.table = 0x648ff0;
-    node.model = item - 1;
-    bool active = false;
-    int wire = 0;
-    reinterpret_cast<void(__thiscall *)(Node *, bool *, int *)>(0x49ae73)(&node, &active, &wire);
-}
 static InlineHook messageMelee, takeDamage, runMode, shoot, bullet, explosion, trace;
 static Matrix networkMatrix(const Pose &p);
 #include "ReplicaState.h"
@@ -77,6 +63,7 @@ struct Replica {
     Id model = 0, revision = 0, grant = 0;
     bool acquired = false;
     bool stripping = false;
+    Id addedGrant = 0;
     CVehicle *car() const { return vehicle ? vehicle->m_Vehicle : nullptr; }
 };
 // ClearAllWeapons walks a circular list until it reaches the sentinel,
@@ -100,35 +87,73 @@ static bool inventoryReady(void *inventory) {
     }
     return node == sentinel && field<uintptr_t>(inventory, 0x9c) == previous;
 }
+// CCharacterWeapons::AddWeapon returns whether the weapon was already
+// present. Look it up after insertion and let the native selector check it.
+static bool equip(Replica &r, CCharacter *ch, void *inventory, const Entity &e) {
+    const int model = int(e.weapon) - 1;
+    auto find = reinterpret_cast<CWeapon *(__thiscall *)(void *, int)>(0x4fb2b1);
+    auto owned = find(inventory, model);
+    auto held = ch->GetWeapon();
+    bool drawn = held && held->pData && held->pData->WeaponType == model;
+    if (!owned || r.addedGrant != e.grant) {
+        if (!owned && field<Id>(inventory, 0x98) >= 12)
+            return false;
+        // Match GiveWeapon's clip count and unlimited starter pistols.
+        reinterpret_cast<bool(__thiscall *)(void *, int, unsigned, bool)>(0x4fb5a0)(inventory, model, 1,
+                                                                                    model == 0 || model == 7);
+        owned = find(inventory, model);
+        if (!owned)
+            return false;
+        // The driver copies the live gun's ammo back into the list every step.
+        if (drawn && held != owned)
+            reinterpret_cast<void(__thiscall *)(CWeapon *, unsigned)>(0x5251f4)(held, 1);
+        r.addedGrant = e.grant;
+    }
+    // Cycling starts at the pending entry. Rebind it even on a refill
+    // or after a strip. A delayed selection must not grant another clip.
+    field<CWeapon *>(inventory, 0xa8) = owned;
+    reinterpret_cast<bool(__thiscall *)(void *)>(0x4fb47a)(inventory);
+    if (field<CWeapon *>(inventory, 0xa4) != owned)
+        return false;
+    if (held && !drawn && !ch->GetVehicle() && !ch->GetEnteringVehicle())
+        ch->DrawWeapon({owned});
+    return true;
+}
 static void updateInventory(Replica &r, CCharacter *ch, const Entity &e) {
-    if (r.grant == e.grant || !e.pose.health || ch->GetHealth() <= 0 || ch->GetDeadState())
+    if (!e.pose.health || ch->GetHealth() <= 0 || ch->GetDeadState() == 3)
         return;
-    if (e.weapon) {
-        equip(e.weapon);
-    } else {
-        if (!r.stripping) {
-            stripHeld(ch);
-            r.ped.input.held = 0;
-            r.ped.input.actions &= ~(Aim | Reload);
-            r.stripping = true;
-            return;
-        }
-        // A draw already submitted by the driver can complete on that
-        // last step. Clear it again before releasing the backing list.
+    // Vehicle entry can disable weapon input (4a216c). Forced exits and
+    // respawns can skip the driver's restore at 4a2005. DrawWeapon and
+    // the on-foot cycle handler both check this permission.
+    if (e.weapon && !field<uint8_t>(ch, 0x7a5) && !ch->GetVehicle() && !ch->GetEnteringVehicle() &&
+        !field<uint8_t>(ch, 0x7b1) && field<int>(ch, 0x670) == 1 && !ch->GetDeadState())
+        field<uint8_t>(ch, 0x7a5) = 1;
+    if (r.grant == e.grant)
+        return;
+    auto life = CLifeSystem::GetInstance();
+    auto localPlayer = life ? life->GetPlayer() : nullptr;
+    auto driver = localPlayer ? localPlayer->GetDriverBehaviour() : nullptr;
+    if (!driver || driver->GetCharacter() != ch)
+        return;
+    auto inventory = reinterpret_cast<char *>(driver) + 0x20c;
+    if (!inventoryReady(inventory))
+        return;
+    if (!e.weapon && !r.stripping) {
+        stripHeld(ch);
+        r.ped.input.held = 0;
+        r.ped.input.actions &= ~(Aim | Reload);
+        r.stripping = true;
+        return;
+    }
+    if (r.stripping) {
+        // Complete a pending strip even if a new grant arrived in between.
         if (ch->ValidWeapon() || field<void *>(ch, 0x5c4) || field<int>(ch, 0x650))
             stripHeld(ch);
-        auto life = CLifeSystem::GetInstance();
-        auto localPlayer = life ? life->GetPlayer() : nullptr;
-        auto driver = localPlayer ? localPlayer->GetDriverBehaviour() : nullptr;
-        if (!driver || driver->GetCharacter() != ch)
-            return;
-        auto inventory = reinterpret_cast<char *>(driver) + 0x20c;
-        if (!inventoryReady(inventory))
-            return;
-        if (field<Id>(inventory, 0x98))
-            reinterpret_cast<void(__thiscall *)(void *)>(0x4fb55f)(inventory);
+        reinterpret_cast<void(__thiscall *)(void *)>(0x4fb55f)(inventory);
+        r.stripping = false;
     }
-    r.stripping = false;
+    if (e.weapon && !equip(r, ch, inventory, e))
+        return;
     r.grant = e.grant;
 }
 static CHandling *handling(CVehicle *car) {
@@ -266,55 +291,6 @@ static void *mainViewport = nullptr;
 static InlineHook createGrenade, createRocket, stepGrenade, stepRocket;
 static InlineHook crashCamera;
 static InlineHook cameraUpdate, viewportDestroy, validWeapon, visualShot;
-// Keep the car at the same camera-space position during travel. Smoothing
-// toward every native eye sample also tracks persistent physics drift.
-struct PassengerCamera {
-    Id car = 0;
-    glm::vec3 anchor{}, offset{}, previous{};
-    float elapsed = 0, settling = 0;
-    bool ready = false, moving = false;
-
-    void follow(Id id, glm::vec3 position, float dt, float speed) {
-        if (car != id || glm::distance(anchor, position) > 10.f || elapsed + dt > .15f)
-            ready = moving = false;
-        elapsed = car == id ? elapsed + dt : dt;
-        car = id;
-        anchor = position;
-        moving = speed > (moving ? .4f : 1.f);
-    }
-
-    glm::vec3 adjust(glm::vec3 eye, glm::quat orientation) {
-        auto rotation = glm::normalize(orientation);
-        auto relative = glm::conjugate(rotation) * (eye - anchor);
-        float distance = glm::length(relative);
-        if (!(distance > 2.f && distance < 18.f)) {
-            ready = false;
-            return eye;
-        }
-        // Compare cuts against the last native sample, not the locked
-        // offset. Let the game pull in quickly if an obstacle gets close.
-        bool cut = glm::distance(relative, previous) > 2.5f || distance < glm::length(offset) - 1.8f;
-        previous = relative;
-        if (!ready || cut) {
-            offset = relative;
-            ready = true;
-            settling = moving ? .25f : 0.f;
-        } else if (!moving || settling > 0.f) {
-            settling = moving ? std::max(0.f, settling - elapsed) : 0.f;
-            offset = glm::mix(offset, relative, 1.f - std::exp(-12.f * elapsed));
-        } else {
-            // Keep vertical suspension travel and limit correction on
-            // long zooms. Native rotation still handles looking around.
-            offset.y = glm::mix(offset.y, relative.y, 1.f - std::exp(-8.f * elapsed));
-            auto delta = offset - relative;
-            auto length = glm::length(delta);
-            if (length > 2.f)
-                offset = relative + delta * (2.f / length);
-        }
-        elapsed = 0;
-        return anchor + rotation * offset;
-    }
-};
 static PassengerCamera followCamera;
 // GameCamera::Draw calls IViewport::SetCameraToWorldTransform (+0xa8).
 // Only adjust that pass. Other callers include the map and reflections.
@@ -322,11 +298,15 @@ static void __fastcall setCamera(void *viewport, void *, Matrix *view) {
     alignas(16) Matrix adjusted;
     if (CALL_SITE == 0x55b179 && view && followCamera.car) {
         auto target = renderMatrices.find(passengerFrame.target);
-        if (target != renderMatrices.end()) {
+        auto camera = GameCamera::GetInstance();
+        // GameCamera::Draw uses the override (+c8) instead of the main
+        // controller (+c4) for temporary views. Leave those views alone.
+        if (target != renderMatrices.end() && camera && !field<void *>(camera, 0xc8)) {
             const auto &shown = passengerFrame.use(passengerFrame.target, target->second);
             followCamera.anchor = glm::vec3(toGLM(shown.pos));
             adjusted = *view;
-            auto eye = followCamera.adjust(glm::vec3(toGLM(view->pos)), glm::quat_cast(toGLM(*view)));
+            auto eye = followCamera.adjust(glm::vec3(toGLM(view->pos)), glm::quat_cast(toGLM(*view)),
+                                           field<uintptr_t>(camera, 0xc4));
             adjusted.pos = fromGLM(glm::vec4(eye, view->pos.W));
             view = &adjusted;
         }

@@ -63,6 +63,38 @@ struct Texture {
         return image != nullptr;
     }
 };
+// State blocks store render states but not the depth/stencil binding.
+// Keep UI draws off the game's shadow surface. This runs only at Present,
+// after the last world pass, since unbinding can discard transient depth.
+struct OverlayState {
+    IDirect3DDevice9 *device;
+    IDirect3DStateBlock9 *block = nullptr;
+    IDirect3DSurface9 *depth = nullptr;
+    DWORD stencil = FALSE;
+    bool captured = false;
+
+    bool capture() {
+        if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &block)) || FAILED(block->Capture()) ||
+            FAILED(device->GetRenderState(D3DRS_STENCILENABLE, &stencil)))
+            return false;
+        auto result = device->GetDepthStencilSurface(&depth);
+        captured = result == D3DERR_NOTFOUND ||
+                   (SUCCEEDED(result) && SUCCEEDED(device->SetDepthStencilSurface(nullptr)));
+        return captured;
+    }
+    ~OverlayState() {
+        if (captured) {
+            if (depth)
+                device->SetDepthStencilSurface(depth);
+            block->Apply();
+            device->SetRenderState(D3DRS_STENCILENABLE, stencil);
+        }
+        if (depth)
+            depth->Release();
+        if (block)
+            block->Release();
+    }
+};
 void render(IDirect3DDevice9 *d) {
     D3DVIEWPORT9 vp{};
     if (FAILED(d->GetViewport(&vp)))
@@ -75,8 +107,8 @@ void render(IDirect3DDevice9 *d) {
         cache.clear();
         return;
     }
-    IDirect3DStateBlock9 *state = nullptr;
-    if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &state)))
+    OverlayState state{d};
+    if (!state.capture())
         return;
     if (cache.size() > 192)
         cache.clear();
@@ -147,7 +179,5 @@ void render(IDirect3DDevice9 *d) {
             d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(Vertex));
         }
     }
-    state->Apply();
-    state->Release();
 }
 } // namespace Overlay

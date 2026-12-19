@@ -100,6 +100,13 @@ add_custom_target(BuildLauncher
 
 add_dependencies(DPLMPClient BuildLauncher)
 
+if(BUILD_TESTING)
+    add_executable(PassengerCameraTest tests/PassengerCameraTest.cpp)
+    target_include_directories(PassengerCameraTest PRIVATE src)
+    target_link_libraries(PassengerCameraTest PRIVATE glm)
+    add_test(NAME passenger-camera COMMAND PassengerCameraTest)
+endif()
+
 set(LAUNCHER_OUT
     "${CMAKE_SOURCE_DIR}/Launcher/Launcher/bin/x86/$<IF:$<CONFIG:Debug>,Debug,Release>/net48"
 )
